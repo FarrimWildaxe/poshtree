@@ -32,7 +32,7 @@ The default features are `v2` and `csharp`. The front-end's items live under the
 
 | Feature | Default | Role |
 | --- | --- | --- |
-| `v2` | Yes | Lossless PowerShell tokens, native parser, text edits, and formatter; no external dependencies. |
+| `v2` | Yes | Lossless PowerShell tokens, native parser, standalone `Add-Type` report, text edits, and formatter; no external dependencies. |
 | `csharp` | Yes | Bounded C# parsing, extraction, and refactoring for `Add-Type`; enables `v2`, adds no external dependencies. |
 
 `csharp` is default-enabled but can be disabled. To use only `v2`:
@@ -169,6 +169,61 @@ raw bodies contain interpolation. Below 64, extracted fragments can still reach
 the statement/expression limit. These are syntactic nesting guards, not complete
 grammar or semantic validation, an input/memory quota, or an arbitrary-tree
 parse/walk/drop stack-safety guarantee.
+
+## Standalone Add-Type report
+
+Call [`poshtree::v2::analyze_add_type`](src/v2/analysis.rs) explicitly for a
+read-only report on PowerShell source. It works with `v2` alone and has the same
+report semantics with `csharp` enabled. It does not use or change the parser's
+[C# metadata](#powershell-source-eligibility-and-cache), the
+[`pinvoke-report` example](examples/pinvoke-report.rs), or the
+[rename helpers](#c-in-add-type).
+
+The rustdoc example analyzes `Add-Type 'a''b'; if ($p) { Add-Type 'Y' }`
+without running it. `confirmed()` contains the raw body `a''b`, with the
+doubled quote intact. The conditional site stays in `unresolved()` even when
+`AddTypeOptions::default().with_conditional_hypotheses(true)` also puts `Y`
+in `hypotheses()`. Check `coverage()` for limits on what was analyzed.
+
+The report looks for the direct bare name `Add-Type`, ignoring ASCII case.
+To supply text, the command must have no invocation operator or redirection
+and must have a single positional argument or one argument bound to the full
+`-TypeDefinition` or `-MemberDefinition` parameter (ASCII case-insensitive,
+no abbreviations or colon forms). It tracks eligible literals and known simple
+variable copies through supported assignments. Functions and filters are
+analyzed in isolation where supported; `if` joins keep only text known and
+byte-identical across all modeled outcomes. Loops, `try`, dynamic invocation,
+and interpolation fragments receive limited discovery or effect handling, not
+runtime evaluation.
+
+Bodies are raw text without delimiters or escape decoding. For here-strings,
+one opening and one closing LF or CRLF are stripped when present; interior
+newlines are preserved. The report owns its results, not the whole input.
+Spans are absolute, half-open UTF-8 byte ranges into the exact original
+snapshot, including any leading BOM. Lexical context does not establish runtime
+behavior. Known text is not evidence of execution, safety, valid C#, or
+editability; an empty report is not proof of absence.
+
+Hypotheses are off by default. When enabled, only eligible conditional sites
+can yield them; they never upgrade ordinary findings or produce edits. The
+inclusive caps per call are checked in this order: 128 candidates, 1 MiB of
+owned UTF-8 text, then 4,096 provenance and context records. The first excess
+adds one `AddTypeReason::HypothesesTruncated` coverage gap naming the cap and
+carrying the site's span and context. No partial candidate is kept; earlier
+hypotheses remain and ordinary analysis continues.
+
+Separate implementation ceilings can change and are not options: 262,144
+original bytes (including any BOM), 32 active guarded parser descents, 32 AST
+nodes per path including the root, and 131,072 parser diagnostic units
+(including charged detached diagnostics). Ordinary analysis is limited to
+262,144 record units, 16 MiB of copied UTF-8 text, and 16,777,216 comparison
+units. These logical limits do not bound total work, time, allocator use, or
+RSS, and do not provide out-of-memory recovery.
+
+A resource refusal or syntax error returns no partial report. For admitted
+syntax errors, read the lexer diagnostics first, then the parser diagnostics,
+each in its native vector order. To roll back adoption, stop calling the
+standalone API. Do not treat an error as an empty report or fall back to an edit.
 
 ## C# in Add-Type
 
