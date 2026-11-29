@@ -89,6 +89,16 @@
 //! assert_eq!(commands, ["Get-ChildItem", "Sort-Object"]);
 //! ```
 //!
+//! # Standalone Add-Type reporting
+//!
+//! Call [`analyze_add_type`] for a read-only [`AddTypeReport`] from original
+//! PowerShell source. This opt-in analysis uses `v2` alone and reports the
+//! same findings with `csharp` enabled. It is separate from the C# metadata
+//! returned by [`parse`], the `pinvoke-report` example, and rename helpers.
+//! Results describe raw text and lexical context, not runtime execution or
+//! editability. See [`analysis`] for supported forms and limits, and
+//! [`AddTypeOptions::with_conditional_hypotheses`] for optional hypotheses.
+//!
 //! # Token kinds and coordinates
 //!
 //! * Line breaks, comments, and whitespace ride as [`Trivia`] on
@@ -118,8 +128,7 @@
 //! * **A UTF-8 BOM becomes whitespace trivia**, so reconstruction stays exact
 //!   ([`lex`] never calls [`strip_bom`](crate::encoding::strip_bom)).
 
-#[cfg(test)]
-mod analysis;
+pub mod analysis;
 pub mod ast;
 #[cfg(feature = "csharp")]
 pub mod csharp;
@@ -135,6 +144,7 @@ pub mod tokens;
 pub mod trivia;
 pub mod variables;
 
+pub use analysis::{analyze_add_type, AddTypeError, AddTypeOptions, AddTypeReport};
 pub use ast::{CSharpImport, CSharpMemberDef, CSharpParam, Node, NodeKind, StringKind};
 pub use edit::{apply_edits, EditError, TextEdit};
 pub use formatter::{format_source, format_source_with, FormatError, FormatOptions};

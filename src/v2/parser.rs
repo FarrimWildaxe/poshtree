@@ -89,15 +89,20 @@ pub fn parse(src: &str) -> ParseOutput {
 
 fn parse_at_depth(src: &str, initial_depth: u32) -> ParseOutput {
     let lexed = lex(src);
-    let lex_errors: Vec<ParseError> = lexed.errors.iter().map(ParseError::from_lex).collect();
     let mut out = parse_tokens_at_depth(src, lexed.tokens, initial_depth);
-    if !lex_errors.is_empty() {
-        // Lexer errors come first, ahead of the parser errors already in `out`.
-        let mut errors = lex_errors;
-        errors.append(&mut out.errors);
-        out.errors = errors;
-    }
+    out.prepend_lex_errors(&lexed.errors);
     out
+}
+
+impl ParseOutput {
+    fn prepend_lex_errors(&mut self, lex_errors: &[LexError]) {
+        if !lex_errors.is_empty() {
+            // Lexer errors come first, ahead of the parser errors already in `out`.
+            let mut errors: Vec<_> = lex_errors.iter().map(ParseError::from_lex).collect();
+            errors.append(&mut self.errors);
+            self.errors = errors;
+        }
+    }
 }
 
 /// Parses tokens that were already produced by [`lex`] over the same `src`,
@@ -126,7 +131,78 @@ pub fn parse_tokens(src: &str, tokens: Vec<Token>) -> ParseOutput {
 }
 
 fn parse_tokens_at_depth(src: &str, tokens: Vec<Token>, initial_depth: u32) -> ParseOutput {
-    let mut parser = Parser {
+    let (parser, script) = parse_script::<false>(src, tokens, initial_depth, 0, None);
+    parser.into_output(script)
+}
+
+/// The private analyzer profile accepts at most 32 active guarded descents
+/// and 32 nodes on any root-to-leaf AST path (the Script root counts). Width
+/// and literal sizes are not depth units. This is not a work or memory budget.
+///
+/// The descent cut sites are statement/primary bodies, ternary entries,
+/// recursive binary/array/unary calls, and detached parse entry. In particular,
+/// a postfix index or member argument reenters through ternary even if its type
+/// target bypassed primary. Block/command/parameter helpers do not add a cycle
+/// without one of these sites. Detached parsing inherits the live depth before
+/// lexing; the lexer and interpolation boundary probe use heap scanner frames.
+/// The separate construction guard covers iterative left folds, mixed nesting,
+/// detached wrappers and final roots; neither rebasing nor ordinary recursive
+/// drop has to traverse an arbitrarily deep tree (even during refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnalysisParseLimit {
+    Descent,
+    TreeHeight,
+    // Cumulative parser diagnostics, including those discarded by detached
+    // interpolation. Counts each record and each UTF-8 byte of its message.
+    DiagnosticUnits,
+}
+
+impl AnalysisParseLimit {
+    pub(super) const fn limit(self) -> usize {
+        match self {
+            Self::Descent => 32,
+            Self::TreeHeight => 32,
+            Self::DiagnosticUnits => 128 * 1024,
+        }
+    }
+}
+
+pub(super) fn parse_analysis_tokens(
+    src: &str,
+    tokens: Vec<Token>,
+) -> Result<ParseOutput, AnalysisParseLimit> {
+    let diagnostic_units = std::cell::Cell::new(AnalysisParseLimit::DiagnosticUnits.limit());
+    parse_analysis_tokens_at_depth(src, tokens, 0, 0, &diagnostic_units)
+}
+
+fn parse_analysis_tokens_at_depth(
+    src: &str,
+    tokens: Vec<Token>,
+    initial_depth: u32,
+    active_descents: usize,
+    diagnostic_units: &std::cell::Cell<usize>,
+) -> Result<ParseOutput, AnalysisParseLimit> {
+    let (parser, script) = parse_script::<true>(
+        src,
+        tokens,
+        initial_depth,
+        active_descents,
+        Some(diagnostic_units),
+    );
+    match parser.analysis_refusal {
+        Some(limit) => Err(limit),
+        None => Ok(parser.into_output(script)),
+    }
+}
+
+fn parse_script<'a, const ANALYSIS: bool>(
+    src: &'a str,
+    tokens: Vec<Token>,
+    initial_depth: u32,
+    active_descents: usize,
+    diagnostic_units: Option<&'a std::cell::Cell<usize>>,
+) -> (Parser<'a, ANALYSIS>, Node) {
+    let mut parser = Parser::<ANALYSIS> {
         tokens,
         src,
         pos: 0,
@@ -136,16 +212,14 @@ fn parse_tokens_at_depth(src: &str, tokens: Vec<Token>, initial_depth: u32) -> P
         suppress_array_comma: false,
         overflowed: false,
         vars: std::collections::HashMap::new(),
+        active_descents,
+        analysis_refusal: None,
+        diagnostic_units,
     };
     let body = parser.parse_block_body(&[]);
     let end = parser.pos;
     let script = parser.make(NodeKind::Script(body), 0, end);
-    let Parser { tokens, errors, .. } = parser;
-    ParseOutput {
-        script,
-        errors,
-        tokens,
-    }
+    (parser, script)
 }
 
 impl ParseError {
@@ -157,7 +231,7 @@ impl ParseError {
     }
 }
 
-struct Parser<'a> {
+struct Parser<'a, const ANALYSIS: bool> {
     tokens: Vec<Token>,
     src: &'a str,
     pos: usize,
@@ -185,12 +259,134 @@ struct Parser<'a> {
     /// invalidate entries; only eligible literal `=` assignments restore them.
     /// Not a scope model.
     vars: std::collections::HashMap<String, (String, Span)>,
+    active_descents: usize,
+    analysis_refusal: Option<AnalysisParseLimit>,
+    diagnostic_units: Option<&'a std::cell::Cell<usize>>,
 }
 
 /// Guards against pathological nesting blowing the stack on adversarial input.
 const MAX_DEPTH: u32 = 200;
 
-impl Parser<'_> {
+// Bind the result in the caller's frame, rather than moving Node through an
+// additional temporary in the ordinary parser's much deeper recursion.
+macro_rules! analysis_child {
+    ($analysis:ident, $parser:ident, let $node:ident = $call:expr) => {
+        analysis_enter!($analysis, $parser);
+        let $node = $call;
+        analysis_leave!($analysis, $parser);
+    };
+}
+
+macro_rules! analysis_enter {
+    ($analysis:ident, $parser:ident) => {
+        if $analysis && !$parser.enter_analysis_descent() {
+            return $parser.refusal_node();
+        }
+    };
+}
+
+macro_rules! analysis_leave {
+    ($analysis:ident, $parser:ident) => {
+        if $analysis {
+            $parser.active_descents -= 1;
+        }
+    };
+}
+
+fn fits_tree_height(node: &Node, remaining: usize) -> bool {
+    if remaining == 0 {
+        return false;
+    }
+    let mut fits = true;
+    node.for_each_child(&mut |child| fits = fits && fits_tree_height(child, remaining - 1));
+    fits
+}
+
+impl<const ANALYSIS: bool> Parser<'_, ANALYSIS> {
+    fn into_output(self, script: Node) -> ParseOutput {
+        ParseOutput {
+            script,
+            errors: self.errors,
+            tokens: self.tokens,
+        }
+    }
+
+    fn admit_descent(&self) -> Result<(), AnalysisParseLimit> {
+        if let Some(limit) = self.analysis_refusal {
+            Err(limit)
+        } else if self.active_descents >= AnalysisParseLimit::Descent.limit() {
+            Err(AnalysisParseLimit::Descent)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn enter_analysis_descent(&mut self) -> bool {
+        if let Err(limit) = self.admit_descent() {
+            self.refuse(limit);
+            false
+        } else {
+            self.active_descents += 1;
+            true
+        }
+    }
+
+    fn refuse(&mut self, limit: AnalysisParseLimit) {
+        // Stop reading tokens and unwind with shallow placeholders. Keep
+        // the first refusal even if callers finish recovery on the way out.
+        self.analysis_refusal.get_or_insert(limit);
+        self.pos = self.tokens.len() - 1;
+    }
+
+    fn refusal_node(&self) -> Node {
+        Node {
+            kind: NodeKind::Error("analysis parse limit exceeded".into()),
+            span: self.span_of(self.pos, self.pos),
+            range: TokenRange {
+                first: self.pos,
+                end: self.pos,
+            },
+        }
+    }
+
+    fn parse_detached(
+        &self,
+        src: &str,
+        initial_depth: u32,
+    ) -> Result<ParseOutput, AnalysisParseLimit> {
+        if ANALYSIS {
+            self.admit_descent()?;
+            let lexed = lex(src);
+            for error in &lexed.errors {
+                // Reserve the formatted ParseError copy; display adds " at ",
+                // the span separator and two decimal byte offsets. Reserve
+                // before descent so active fragment error lists also fit.
+                self.spend_analysis_diagnostic(
+                    error.message.len()
+                        + " at ..".len()
+                        + decimal_width(error.span.start)
+                        + decimal_width(error.span.end),
+                )?;
+            }
+            let mut out = parse_analysis_tokens_at_depth(
+                src,
+                lexed.tokens,
+                initial_depth,
+                self.active_descents + 1,
+                self.analysis_diagnostic_units(),
+            )?;
+            out.prepend_lex_errors(&lexed.errors);
+            return Ok(out);
+        }
+        Ok(parse_at_depth(src, initial_depth))
+    }
+
+    fn derives_csharp(&self) -> bool {
+        // The analyzer consumes PowerShell source syntax, not native
+        // Add-Type metadata or its traversal-order cache.
+        !ANALYSIS
+    }
+
     // Cursor
 
     fn kind(&self) -> T {
@@ -251,11 +447,20 @@ impl Parser<'_> {
         if self.at(k) {
             self.bump();
         } else {
+            if ANALYSIS {
+                if self.admit_analysis_diagnostic("expected ".len() + what.len()) {
+                    self.push_error(format!("expected {what}"));
+                }
+                return;
+            }
             self.error(&format!("expected {what}"));
         }
     }
 
     fn error(&mut self, message: &str) {
+        if ANALYSIS && !self.admit_analysis_diagnostic(message.len()) {
+            return;
+        }
         let span = self.tokens[self.pos].span;
         self.errors.push(ParseError {
             message: message.to_string(),
@@ -263,14 +468,61 @@ impl Parser<'_> {
         });
     }
 
+    fn push_error(&mut self, message: String) {
+        let span = self.tokens[self.pos].span;
+        self.errors.push(ParseError { message, span });
+    }
+
+    fn analysis_diagnostic_units(&self) -> &std::cell::Cell<usize> {
+        self.diagnostic_units
+            .expect("analysis parser has a diagnostic budget")
+    }
+
+    fn spend_analysis_diagnostic(&self, bytes: usize) -> Result<(), AnalysisParseLimit> {
+        let units = self.analysis_diagnostic_units();
+        // One record plus the UTF-8 bytes of its owned diagnostic text.
+        let remaining = units
+            .get()
+            .checked_sub(1)
+            .and_then(|units| units.checked_sub(bytes))
+            .ok_or(AnalysisParseLimit::DiagnosticUnits)?;
+        units.set(remaining);
+        Ok(())
+    }
+
+    fn admit_analysis_diagnostic(&mut self, bytes: usize) -> bool {
+        if self.analysis_refusal.is_some() {
+            return false;
+        }
+        if let Err(limit) = self.spend_analysis_diagnostic(bytes) {
+            self.refuse(limit);
+            return false;
+        }
+        true
+    }
+
     // Node construction
 
-    fn make(&self, kind: NodeKind, first: usize, end: usize) -> Node {
-        Node {
-            kind,
-            span: self.span_of(first, end),
-            range: TokenRange { first, end },
+    fn make(&mut self, kind: NodeKind, first: usize, end: usize) -> Node {
+        self.make_spanned(kind, self.span_of(first, end), TokenRange { first, end })
+    }
+
+    fn make_spanned(&mut self, kind: NodeKind, span: Span, range: TokenRange) -> Node {
+        let node = Node { kind, span, range };
+        if ANALYSIS {
+            if self.analysis_refusal.is_some() {
+                return self.refusal_node();
+            }
+            // Each child was already admitted. A rejected candidate can be
+            // at most 33 nodes high on drop; it cannot enter another fold,
+            // be attached to a parent, or be rebased.
+            let limit = AnalysisParseLimit::TreeHeight;
+            if !fits_tree_height(&node, limit.limit()) {
+                self.refuse(limit);
+                return self.refusal_node();
+            }
         }
+        node
     }
 
     fn span_of(&self, first: usize, end: usize) -> Span {
@@ -413,8 +665,10 @@ impl Parser<'_> {
     }
 
     fn parse_statement(&mut self) -> Node {
+        analysis_enter!(ANALYSIS, self);
         if self.enter() {
             self.leave();
+            analysis_leave!(ANALYSIS, self);
             // Past the depth limit, consume one token and return an error node
             // spanning it. Consuming keeps the enclosing block loop making
             // progress without its no-progress path logging a second error per
@@ -435,6 +689,7 @@ impl Parser<'_> {
         self.in_command_argument = saved;
         self.suppress_array_comma = saved_comma;
         self.leave();
+        analysis_leave!(ANALYSIS, self);
         node
     }
 
@@ -536,7 +791,7 @@ impl Parser<'_> {
                 // source before any later Add-Type command can use it.
                 self.invalidate_cached_variable(&expr);
                 // Only an eligible literal `=` can restore the syntactic source cache.
-                if op == "=" {
+                if op == "=" && self.derives_csharp() {
                     if let (
                         NodeKind::Variable(raw),
                         NodeKind::StringLiteral {
@@ -576,6 +831,9 @@ impl Parser<'_> {
     }
 
     fn invalidate_cached_variable(&mut self, node: &Node) {
+        if !self.derives_csharp() {
+            return;
+        }
         if let NodeKind::Variable(raw) = &node.kind {
             let n = raw.trim_start_matches('$');
             if !n.contains(':') && !n.starts_with('{') {
@@ -670,7 +928,7 @@ impl Parser<'_> {
         elements: &[Node],
         start: usize,
     ) -> Option<Box<Node>> {
-        if invocation {
+        if invocation || !self.derives_csharp() {
             return None;
         }
         let NodeKind::BareWord(cmd) = &name.kind else {
@@ -1494,6 +1752,7 @@ impl Parser<'_> {
     }
 
     fn parse_ternary(&mut self) -> Node {
+        analysis_enter!(ANALYSIS, self);
         let start = self.pos;
         let condition = self.parse_binary(0);
         if self.at_op("?") {
@@ -1505,6 +1764,7 @@ impl Parser<'_> {
                 self.error("expected ':' in ternary");
             }
             let if_false = self.parse_ternary();
+            analysis_leave!(ANALYSIS, self);
             return self.make(
                 NodeKind::Ternary {
                     condition: Box::new(condition),
@@ -1515,6 +1775,7 @@ impl Parser<'_> {
                 self.pos,
             );
         }
+        analysis_leave!(ANALYSIS, self);
         condition
     }
 
@@ -1528,7 +1789,7 @@ impl Parser<'_> {
                 }
                 let op = self.value().to_string();
                 self.bump();
-                let right = self.parse_binary(prec + 1);
+                analysis_child!(ANALYSIS, self, let right = self.parse_binary(prec + 1));
                 left = self.make(
                     NodeKind::Binary {
                         op,
@@ -1549,8 +1810,13 @@ impl Parser<'_> {
             if STAR_PREC < min_prec {
                 break;
             }
-            let Some(segments) = self.glued_star_segments() else {
-                break;
+            let segments = match self.glued_star_segments() {
+                Ok(Some(segments)) => segments,
+                Ok(None) => break,
+                Err(limit) => {
+                    self.refuse(limit);
+                    break;
+                }
             };
             let range_end = self.bump() + 1;
             for (mut seg, delta) in segments {
@@ -1567,15 +1833,18 @@ impl Parser<'_> {
                     },
                 );
                 let span = Span::new(left.span.start, seg.span.end);
-                left = Node {
-                    kind: NodeKind::Binary {
+                left = self.make_spanned(
+                    NodeKind::Binary {
                         op: "*".to_string(),
                         left: Box::new(left),
                         right: Box::new(seg),
                     },
                     span,
                     range,
-                };
+                );
+                if ANALYSIS && self.analysis_refusal.is_some() {
+                    break;
+                }
             }
         }
         left
@@ -1588,26 +1857,30 @@ impl Parser<'_> {
     /// `**`) returns `None`, so glob arguments keep the wildcard reading, and
     /// the whole path is suppressed in command-argument position, where `$x*2`
     /// is a glob continuation.
-    fn glued_star_segments(&self) -> Option<Vec<(Node, usize)>> {
+    fn glued_star_segments(&self) -> Result<Option<Vec<(Node, usize)>>, AnalysisParseLimit> {
         if self.in_command_argument || !self.at(T::Generic) {
-            return None;
+            return Ok(None);
         }
         let tok = &self.tokens[self.pos];
-        let rest = tok.value.strip_prefix('*')?;
+        let Some(rest) = tok.value.strip_prefix('*') else {
+            return Ok(None);
+        };
         if rest.is_empty() {
-            return None; // a lone `*` is already an Operator
+            return Ok(None); // a lone `*` is already an Operator
         }
         let mut segments = Vec::new();
         let mut offset = tok.span.start + 1; // past the leading `*`
         for seg in rest.split('*') {
             if seg.is_empty() {
-                return None; // `**` stays a glob
+                return Ok(None); // `**` stays a glob
             }
-            let sub = parse(seg);
+            let sub = self.parse_detached(seg, 0)?;
             if !sub.errors.is_empty() {
-                return None;
+                return Ok(None);
             }
-            let node = unwrap_single_expression(sub.script)?;
+            let Some(node) = unwrap_single_expression(sub.script) else {
+                return Ok(None);
+            };
             let is_numeric = match &node.kind {
                 NodeKind::Number(_) => true,
                 // `-` is a word character (command names), so `*-2` glues too;
@@ -1618,12 +1891,12 @@ impl Parser<'_> {
                 _ => false,
             };
             if !is_numeric {
-                return None; // `*abc` is a glob word, not multiplication
+                return Ok(None); // `*abc` is a glob word, not multiplication
             }
             segments.push((node, offset));
             offset += seg.len() + 1; // past this segment and the next `*`
         }
-        Some(segments)
+        Ok(Some(segments))
     }
 
     fn binary_prec(&self) -> Option<u8> {
@@ -1683,7 +1956,7 @@ impl Parser<'_> {
         let first = self.parse_unary();
         if self.at(T::Comma) && !self.suppress_array_comma {
             self.bump();
-            let rest = self.parse_array_literal();
+            analysis_child!(ANALYSIS, self, let rest = self.parse_array_literal());
             return self.make(NodeKind::ArrayLiteral(vec![first, rest]), start, self.pos);
         }
         first
@@ -1694,7 +1967,7 @@ impl Parser<'_> {
         if self.at(T::Comma) {
             // Unary comma: `,$x` is a one-element array.
             self.bump();
-            let operand = self.parse_unary();
+            analysis_child!(ANALYSIS, self, let operand = self.parse_unary());
             return self.make(NodeKind::ArrayLiteral(vec![operand]), start, self.pos);
         }
         if self.at(T::Operator) {
@@ -1702,7 +1975,7 @@ impl Parser<'_> {
             if is_unary_operator_word(&tok.value.to_ascii_lowercase()) {
                 let op = self.value().to_string();
                 self.bump();
-                let operand = self.parse_unary();
+                analysis_child!(ANALYSIS, self, let operand = self.parse_unary());
                 if matches!(op.as_str(), "++" | "--") {
                     self.invalidate_cached_variable(&operand);
                 }
@@ -1719,7 +1992,7 @@ impl Parser<'_> {
         if self.at(T::LBracket) {
             let (type_name, b_start) = self.parse_bracket_type();
             if self.is_value_start() {
-                let operand = self.parse_unary();
+                analysis_child!(ANALYSIS, self, let operand = self.parse_unary());
                 return self.make(
                     NodeKind::Cast {
                         type_name,
@@ -1850,8 +2123,10 @@ impl Parser<'_> {
     }
 
     fn parse_primary(&mut self) -> Node {
+        analysis_enter!(ANALYSIS, self);
         if self.enter() {
             self.leave();
+            analysis_leave!(ANALYSIS, self);
             // Past the depth limit (sticky once hit): consume one token and
             // return an error node. Consuming guarantees the cursor advances, so
             // an enclosing loop or a parent retry drains the remaining input
@@ -1865,6 +2140,7 @@ impl Parser<'_> {
         }
         let node = self.parse_primary_inner();
         self.leave();
+        analysis_leave!(ANALYSIS, self);
         node
     }
 
@@ -1923,6 +2199,15 @@ impl Parser<'_> {
                 self.leaf(NodeKind::BareWord(v))
             }
             _ => {
+                if ANALYSIS {
+                    let bytes = "unexpected token ''".len() + self.value().len();
+                    if !self.admit_analysis_diagnostic(bytes) {
+                        return self.refusal_node();
+                    }
+                    let v = self.value().to_string();
+                    self.push_error(format!("unexpected token '{v}'"));
+                    return self.leaf(NodeKind::Error(v));
+                }
                 let v = self.value().to_string();
                 self.error(&format!("unexpected token '{v}'"));
                 self.leaf(NodeKind::Error(v))
@@ -1941,7 +2226,20 @@ impl Parser<'_> {
             // input; real code never approaches this depth.
             if inner.contains('$') && self.depth < 64 {
                 let base = body_span(&value, kind, span).start;
-                extract_interpolations(inner, base, i, self.depth)
+                match extract_interpolations(
+                    self,
+                    inner,
+                    base,
+                    i,
+                    #[cfg(test)]
+                    variable_reference_len,
+                ) {
+                    Ok(parts) => parts,
+                    Err(limit) => {
+                        self.refuse(limit);
+                        Vec::new()
+                    }
+                }
             } else {
                 Vec::new()
             }
@@ -2109,7 +2407,13 @@ fn strip_here_newlines(s: &str) -> &str {
 /// Extracts interpolation nodes (`$var`, `${name}`, `$(...)`) from the body of
 /// an expandable string. Parts have source byte spans and an empty token range,
 /// since their bytes are owned by the string token.
-fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth: u32) -> Vec<Node> {
+fn extract_interpolations<const ANALYSIS: bool>(
+    parser: &mut Parser<'_, ANALYSIS>,
+    inner: &str,
+    base: usize,
+    idx: usize,
+    #[cfg(test)] mut probe_variable: impl FnMut(&str) -> Option<usize>,
+) -> Result<Vec<Node>, AnalysisParseLimit> {
     let range = TokenRange {
         first: idx,
         end: idx,
@@ -2118,6 +2422,7 @@ fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth:
     let span_at = |a: usize, z: usize| Span::new(base + a, base + z);
     let mut parts = Vec::new();
     let mut i = 0;
+    let mut braced_suffix_unclosed = false;
     while i < n {
         // Cursor positions are bytes; non-ASCII text and escaped characters
         // advance by whole scalars so slicing stays on UTF-8 boundaries.
@@ -2130,6 +2435,9 @@ fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth:
             continue;
         }
         if inner[i..].starts_with("$(") {
+            if ANALYSIS {
+                parser.admit_descent()?;
+            }
             let closed_end = scan_subexpression_end(&inner[i..]).map(|end| i + end);
             let end = closed_end.unwrap_or(n);
             // Strip only a confirmed root closer. An unclosed fragment keeps
@@ -2139,8 +2447,9 @@ fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth:
             // Boundary-probe and fragment diagnostics intentionally stay local,
             // preserving the outer parser's existing error policy.
             // Inherit nesting, but keep the cache and sticky overflow latch
-            // fragment-local so recovery cannot poison the enclosing parser.
-            let mut script = parse_at_depth(sub_src, enclosing_depth).script;
+            // fragment-local so ordinary syntax recovery cannot poison the
+            // enclosing parser. A structural refusal must propagate instead.
+            let mut script = parser.parse_detached(sub_src, parser.depth)?.script;
             // Fragment spans are relative to `sub_src` (base 0). Lift them to
             // absolute source offsets: `sub_src` begins at the byte after `$(`,
             // i.e. `base + i + 2`. Without this, a variable inside the
@@ -2148,16 +2457,43 @@ fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth:
             // wrong bytes (or, worse, at coincidentally matching ones).
             let delta = base + i + 2;
             rebase(&mut script, delta, range);
-            parts.push(Node {
-                kind: NodeKind::SubExpression(Box::new(script)),
-                span: span_at(i, end),
+            let part = parser.make_spanned(
+                NodeKind::SubExpression(Box::new(script)),
+                span_at(i, end),
                 range,
-            });
+            );
+            if ANALYSIS {
+                if let Some(limit) = parser.analysis_refusal {
+                    return Err(limit);
+                }
+            }
+            parts.push(part);
             i = end;
             continue;
         }
         if c == '$' {
-            if let Some(consumed) = variable_reference_len(&inner[i..]) {
+            let suffix = &inner[i..];
+            let consumed = {
+                let braced = ANALYSIS && suffix.starts_with("${");
+                if braced && braced_suffix_unclosed {
+                    None
+                } else {
+                    #[cfg(test)]
+                    let consumed = probe_variable(suffix);
+                    #[cfg(not(test))]
+                    let consumed = variable_reference_len(suffix);
+                    // A failed `${` scan found no unescaped `}` through EOF.
+                    // A backtick can escape a later `$`, but not past its `{`,
+                    // so the scan always resumes in sync after that opener.
+                    // Successful probes consume their prefixes; together
+                    // with one failed suffix these scans are disjoint.
+                    if braced && consumed.is_none() {
+                        braced_suffix_unclosed = true;
+                    }
+                    consumed
+                }
+            };
+            if let Some(consumed) = consumed {
                 let raw = inner[i..i + consumed].to_string();
                 parts.push(Node {
                     kind: NodeKind::Variable(raw),
@@ -2170,14 +2506,9 @@ fn extract_interpolations(inner: &str, base: usize, idx: usize, enclosing_depth:
         }
         i += c.len_utf8();
     }
-    parts
+    Ok(parts)
 }
 
-/// Shifts every span in `node` by `delta` and pins its token range to `range`.
-/// Used to lift a sub-expression that was parsed from a detached substring
-/// (offsets relative to that substring) into the coordinates of the original
-/// source. The token range is set to the string token's placeholder, since the
-/// sub-expression's tokens are not part of the outer token stream.
 /// Whether a dash-word (lowercased) is a prefix-unary operator. Shared by
 /// `is_value_start` (to route the expression) and `parse_unary` (to build the
 /// node), so the two cannot disagree about what begins a unary expression.
@@ -2199,6 +2530,10 @@ fn is_unary_operator_word(word: &str) -> bool {
     )
 }
 
+fn decimal_width(offset: usize) -> usize {
+    offset.checked_ilog10().map_or(1, |log| log as usize + 1)
+}
+
 /// Peels single-statement `Script`/`Pipeline` wrappers off a re-parsed
 /// fragment, yielding the one expression inside, or `None` when the fragment
 /// is not exactly one expression.
@@ -2215,6 +2550,9 @@ fn unwrap_single_expression(node: Node) -> Option<Node> {
     }
 }
 
+/// Lifts a detached tree into the outer source, pinning its ranges to the
+/// outer token rather than exposing the fragment's own token indices.
+/// The analysis path calls this only on already admitted trees.
 fn rebase(node: &mut Node, delta: usize, range: TokenRange) {
     node.span = Span::new(node.span.start + delta, node.span.end + delta);
     node.range = range;
@@ -2657,6 +2995,96 @@ mod tests {
             out.errors
         );
         out.script
+    }
+
+    #[test]
+    fn analysis_parse_at_detached_limits_keeps_absolute_member_span_and_range() {
+        // Each of the seven interpolations adds four active descents:
+        // statement, ternary, primary, and detached entry. The innermost
+        // statement, ternary, unary edge and primary take the count to 32.
+        // A flat suffix adds seven AST nodes without another guarded descent,
+        // for a 32-node path: 7*(String + SubExpression + Script) + outer Script
+        // + Unary + 8 member accesses + Variable.
+        let source = format!(
+            "\u{feff}\"é $( {}! $obj{}.Value{}",
+            "\"$( ".repeat(6),
+            ".P ".repeat(7),
+            " )\"".repeat(7)
+        );
+
+        let out = parse_analysis_tokens(&source, lex(&source).tokens).unwrap();
+
+        let mut members = Vec::new();
+        out.script.walk(&mut |node| match &node.kind {
+            NodeKind::MemberAccess {
+                member,
+                member_span,
+                ..
+            } if member == "Value" => {
+                members.push((node.span, *member_span, node.range));
+            }
+            _ => {}
+        });
+        assert_eq!(out.errors, vec![]);
+        assert_eq!(
+            members,
+            vec![(
+                Span::new(36, 67),
+                Some(Span::new(62, 67)),
+                TokenRange { first: 0, end: 0 }
+            )]
+        );
+    }
+
+    #[test]
+    fn analysis_interpolation_probes_only_the_first_unclosed_braced_suffix() {
+        let inner = "${a`}b} ${title $name ${unit`}";
+        let diagnostic_units = std::cell::Cell::new(128 * 1024);
+        let (mut parser, _) =
+            parse_script::<true>("", lex("").tokens, 0, 0, Some(&diagnostic_units));
+        let mut probes = Vec::new();
+
+        let parts = extract_interpolations(&mut parser, inner, 0, 0, |suffix| {
+            let consumed = variable_reference_len(suffix);
+            probes.push((suffix.len(), consumed));
+            consumed
+        })
+        .unwrap();
+
+        assert_eq!(probes, [(30, Some(7)), (22, None), (14, Some(5))]);
+        assert_eq!(
+            parts.iter().map(interpolation_shape).collect::<Vec<_>>(),
+            [
+                (
+                    "variable",
+                    "${a`}b}".into(),
+                    Span::new(0, 7),
+                    TokenRange { first: 0, end: 0 }
+                ),
+                (
+                    "variable",
+                    "$name".into(),
+                    Span::new(16, 21),
+                    TokenRange { first: 0, end: 0 }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn analysis_parse_keeps_source_command_without_derived_csharp() {
+        let source = "Add-Type -MemberDefinition 'public static void M() {}'";
+
+        let out = parse_analysis_tokens(source, lex(source).tokens).unwrap();
+
+        let mut commands = Vec::new();
+        out.script.walk(&mut |node| {
+            if let NodeKind::Command { name, csharp, .. } = &node.kind {
+                commands.push((name.span, csharp.is_some()));
+            }
+        });
+        assert_eq!(out.errors, vec![]);
+        assert_eq!(commands, vec![(Span::new(0, 8), false)]);
     }
 
     #[test]
@@ -3423,6 +3851,39 @@ mod tests {
         assert_eq!(crate::v2::reconstruct(&out.tokens), src);
     }
 
+    #[test]
+    fn analysis_interpolation_does_not_carry_failed_probe_into_next_detached_body() {
+        let src = r#""$("é ${title $name") $("${a`}b}")""#;
+        let expected = [
+            ("double", src, 0, 36, 1),
+            ("sub", "", 1, 22, 0),
+            ("script", "", 3, 21, 0),
+            ("double", r#""é ${title $name""#, 3, 21, 0),
+            ("variable", "$name", 15, 20, 0),
+            ("sub", "", 23, 35, 0),
+            ("script", "", 25, 34, 0),
+            ("double", r#""${a`}b}""#, 25, 34, 0),
+            ("variable", "${a`}b}", 26, 33, 0),
+        ]
+        .into_iter()
+        .map(|(tag, raw, start, end, last)| {
+            (
+                tag,
+                raw.into(),
+                Span::new(start, end),
+                TokenRange {
+                    first: 0,
+                    end: last,
+                },
+            )
+        })
+        .collect();
+
+        let out = parse_analysis_tokens(src, lex(src).tokens).unwrap();
+
+        assert_subexpression_boundary(out, src, expected, vec![]);
+    }
+
     subexpression_boundary_cases! {
         (parse_boundary_single_quote, parse_tokens_boundary_single_quote):
             r#""$(')') $tail";42"#, [
@@ -3742,6 +4203,9 @@ mod tests {
             "\"${}\"", "\"${}\"", Double, [("${}", 1, 4)];
         (parse_variable_unclosed_braces, parse_tokens_variable_unclosed_braces):
             "\"${open\"", "\"${open\"", Double, [];
+        (parse_variable_unclosed_braces_keep_later_plain_variable,
+            parse_tokens_variable_unclosed_braces_keep_later_plain_variable):
+            "\"${title $name\"", "\"${title $name\"", Double, [("$name", 9, 14)];
         (parse_variable_only_escaped_brace, parse_tokens_variable_only_escaped_brace):
             "\"${a`}\"", "\"${a`}\"", Double, [];
         (parse_variable_unsupported_dollars, parse_tokens_variable_unsupported_dollars):

@@ -1,33 +1,152 @@
-//! Test-only Add-Type analysis prototype.
+//! Bounded, source-only analysis of supported `Add-Type` forms.
 //!
-//! Strict argument selection and raw literal provenance, not execution.
-//! No result here validates PowerShell or C#, proves runtime absence, or
-//! authorizes an edit. Straight-line transfers use a deliberately bounded
-//! environment. Function findings describe isolated definition contexts, not
-//! proof that a function is called or its body executes.
-//! Conditional joins model all syntactic outcomes, without choosing a branch;
-//! ordinary findings inside those regions remain discovery-only. Opt-in bounded
-//! hypotheses describe known text at conditional sites, never execution.
-//! Loops invalidate summarized writes without executing any iteration or header.
-//! Conditional expressions summarize potential effects, never result values.
-//! Try regions union body effects without exception routing or finally restores.
+//! Call [`analyze_add_type`] explicitly with the original PowerShell source.
+//! The report needs only `v2` and behaves the same with `csharp` enabled.
+//! It neither reads nor changes the `Add-Type` metadata attached by
+//! [`parse`](super::parse). The `pinvoke-report` example and rename helpers
+//! are separate consumers, not steps in standalone analysis.
+//!
+//! # What is analyzed
+//!
+//! The analysis recognizes the direct bare name `Add-Type` ignoring ASCII
+//! case. For value analysis it requires no invocation operator or redirection,
+//! and exactly one positional argument or one argument bound to the full
+//! `-TypeDefinition` or `-MemberDefinition` parameter, ignoring ASCII case.
+//! Abbreviated and colon forms are not supported.
+//!
+//! Single-quoted strings and single-quoted here-strings can supply known text.
+//! Double-quoted strings and double-quoted here-strings can do so only if they
+//! contain no unescaped `$`. The check skips the next character after a
+//! backtick, but the returned text keeps doubled quotes and backticks as
+//! written. The body excludes delimiters and, for here-strings, strips at
+//! most one LF or CRLF just after the opener and then one just before the
+//! closer. Other newlines are preserved. This is raw source text, not a
+//! decoded runtime string.
+//!
+//! Straight-line `=` assignments can carry literals and known variable copies
+//! through supported simple, unqualified variables, ignoring ASCII case.
+//! Parentheses around a supported value preserve it. Compound writes and
+//! increments can invalidate tracked values; commands can clear them.
+//! Supported function and filter bodies are analyzed in isolation, without
+//! importing captures or parameter defaults or exporting local writes.
+//! An `if` join keeps a value only if its raw text is known and byte-identical
+//! in every modeled outcome, including the implicit outcome without an `else`.
+//! The join retains provenance from those outcomes without selecting a branch.
+//!
+//! Recognized sites inside conditional regions remain unresolved in ordinary
+//! analysis. Loops and `try` can invalidate summarized writes or discard all
+//! tracked values, but do not transfer values from their bodies, run loop
+//! headers, route exceptions, or restore a value from `finally`. Conditional
+//! expressions likewise summarize possible effects, not result values.
+//! In unsupported regions, such as dynamic invocation or interpolation
+//! fragments, discovery can report a coverage gap and any directly recognized
+//! nested sites; it does not resolve dynamic targets or provide complete
+//! fragment diagnostics.
+//!
+//! No PowerShell or C# is executed. Known text is not proof of runtime
+//! execution, safety, valid C#, or editability, and an empty report is not
+//! proof of absence.
+//!
+//! # Admission and ordinary analysis limits
+//!
+//! The current implementation ceilings for this entry point may change and
+//! are not caller options:
+//!
+//! * 262,144 bytes of original UTF-8 input, including any leading BOM, before
+//!   lexing.
+//! * 32 active guarded parser descents and 32 AST nodes on any root-to-leaf
+//!   path, including the root.
+//! * 131,072 cumulative diagnostic units: one per charged record plus the
+//!   UTF-8 bytes of its message, including charged detached diagnostics that
+//!   are not returned in the outer diagnostic vectors.
+//! * 262,144 cumulative ordinary record units, 16 MiB of copied UTF-8 text,
+//!   and 16,777,216 comparison units.
+//!
+//! These are logical limits, not bounds on total work or time, allocator
+//! usage, or RSS, and do not provide out-of-memory recovery. A limit refusal
+//! returns [`AddTypeError::ResourceLimit`] with no partial report. Do not
+//! substitute an empty report or fall back to an edit on error. To roll
+//! back adoption of the standalone report, stop calling the API.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::ast::{Node, NodeKind, StringKind};
 use super::lexer::lex;
-use super::parser::{body_span, is_constant_string, parse_tokens, string_inner, ParseError};
+use super::parser::{
+    body_span, is_constant_string, parse_analysis_tokens, string_inner, AnalysisParseLimit,
+    ParseError,
+};
 use super::span::Span;
 use super::tokens::{LexError, Token, TokenKind};
 use super::variables::{AUTOMATIC_VARIABLES, PREFERENCE_VARIABLES};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct CoreReport {
+/// Owned findings for the analyzed subset of PowerShell, not an execution trace.
+///
+/// The report owns its text and provenance but does not retain the whole input.
+/// Spans are absolute, half-open UTF-8 byte ranges into the exact original
+/// snapshot, including any leading BOM. Context paths describe lexical
+/// nesting, not runtime invocation or scope binding.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Default))]
+pub struct AddTypeReport {
     confirmed: Vec<Confirmed>,
     unresolved: Vec<Unresolved>,
     coverage: Vec<CoverageGap>,
     hypotheses: Vec<HypothesisConditionalSite>,
+}
+
+impl AddTypeReport {
+    /// Sites with known raw text under the ordinary analysis, in source order.
+    pub fn confirmed(&self) -> &[Confirmed] {
+        &self.confirmed
+    }
+
+    /// Discovered sites without an ordinary confirmation, in source order.
+    pub fn unresolved(&self) -> &[Unresolved] {
+        &self.unresolved
+    }
+
+    /// Regions and limits that restrict what the analysis can say about the source.
+    pub fn coverage(&self) -> &[CoverageGap] {
+        &self.coverage
+    }
+
+    /// Optional conditional candidates, separate from ordinary findings.
+    pub fn hypotheses(&self) -> &[HypothesisConditionalSite] {
+        &self.hypotheses
+    }
+}
+
+/// Controls optional analysis output. Conditional hypotheses are off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddTypeOptions {
+    include_hypotheses: bool,
+}
+
+impl AddTypeOptions {
+    /// Enables or disables conditional hypotheses without upgrading ordinary findings.
+    ///
+    /// Off by default. When enabled, a site can yield a hypothesis only if
+    /// analysis of an `if` condition or arm resolves its supported argument
+    /// to known raw text. Discovery alone does not qualify. These sites
+    /// remain unresolved in ordinary analysis, and hypotheses never
+    /// authorize edits.
+    ///
+    /// The fixed, inclusive caps per invocation are checked in this priority
+    /// order: 128 candidates, 1 MiB of owned UTF-8 text (bodies, origin
+    /// spellings, and context names), then 4,096 provenance and context
+    /// records. At the first eligible site that would exceed a cap, collection
+    /// stops and adds one [`AddTypeReason::HypothesesTruncated`] coverage gap
+    /// identifying the [`HypothesisLimit`] and carrying the site's span and
+    /// lexical context. No partial candidate is retained; earlier hypotheses
+    /// are kept and ordinary analysis continues.
+    #[must_use]
+    pub fn with_conditional_hypotheses(mut self, enabled: bool) -> Self {
+        self.include_hypotheses = enabled;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,18 +155,21 @@ struct AnalysisOptions {
     hypothesis_limits: HypothesisLimits,
 }
 
+#[cfg(test)]
 impl Default for AnalysisOptions {
     fn default() -> Self {
         Self {
             include_hypotheses: false,
-            hypothesis_limits: HypothesisLimits {
-                candidates: 128,
-                owned_text_bytes: 1 << 20,
-                provenance_context_records: 4096,
-            },
+            hypothesis_limits: HYPOTHESIS_LIMITS,
         }
     }
 }
+
+const HYPOTHESIS_LIMITS: HypothesisLimits = HypothesisLimits {
+    candidates: 128,
+    owned_text_bytes: 1 << 20,
+    provenance_context_records: 4096,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HypothesisLimits {
@@ -56,20 +178,30 @@ struct HypothesisLimits {
     provenance_context_records: usize,
 }
 
+/// The fixed conditional-hypothesis cap that stopped collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HypothesisLimit {
+#[non_exhaustive]
+pub enum HypothesisLimit {
+    /// Number of admitted candidates.
     CandidateCount,
+    /// UTF-8 bytes of owned body text, origin spellings, and context names.
     OwnedTextBytes,
+    /// Number of owned provenance records and context frames.
     ProvenanceContextRecords,
 }
 
+/// Why a site with known raw text is only a hypothesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HypothesisReason {
+#[non_exhaustive]
+pub enum HypothesisReason {
+    /// The text is known at a syntactic conditional site, without selecting a branch.
     ConditionalSite,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HypothesisConditionalSite {
+/// Known raw text at a conditional site, not evidence that the site executes.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+pub struct HypothesisConditionalSite {
     site: AddTypeSite,
     reason: HypothesisReason,
     raw_body: String,
@@ -79,8 +211,49 @@ struct HypothesisConditionalSite {
     context: Context,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Confirmed {
+impl HypothesisConditionalSite {
+    /// The command and selected argument coordinates.
+    pub fn site(&self) -> &AddTypeSite {
+        &self.site
+    }
+
+    /// Why this site is reported only as a hypothesis.
+    pub fn reason(&self) -> HypothesisReason {
+        self.reason
+    }
+
+    /// Raw literal body text, without the delimiters or escape decoding.
+    pub fn raw_body(&self) -> &str {
+        &self.raw_body
+    }
+
+    /// Source literals from which the body text was derived.
+    pub fn literal_origins(&self) -> &[LiteralOrigin] {
+        &self.literal_origins
+    }
+
+    /// Assignments through which the body text was tracked.
+    pub fn assignment_origins(&self) -> &[AssignmentOrigin] {
+        &self.assignment_origins
+    }
+
+    /// Variable references through which the body text was tracked.
+    pub fn reference_origins(&self) -> &[ReferenceOrigin] {
+        &self.reference_origins
+    }
+
+    /// Lexical context, outermost first.
+    pub fn context(&self) -> &[ContextFrame] {
+        &self.context.path
+    }
+}
+
+/// A site whose raw argument text is known under the ordinary analysis.
+///
+/// This does not validate the text or establish that the command executes.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+pub struct Confirmed {
     site: AddTypeSite,
     raw_body: String,
     literal_origins: Vec<LiteralOrigin>,
@@ -89,28 +262,110 @@ struct Confirmed {
     context: Context,
 }
 
+impl Confirmed {
+    /// The command and selected argument coordinates.
+    pub fn site(&self) -> &AddTypeSite {
+        &self.site
+    }
+
+    /// Raw literal body text, without the delimiters or escape decoding.
+    pub fn raw_body(&self) -> &str {
+        &self.raw_body
+    }
+
+    /// Source literals from which the body text was derived.
+    pub fn literal_origins(&self) -> &[LiteralOrigin] {
+        &self.literal_origins
+    }
+
+    /// Assignments through which the body text was tracked.
+    pub fn assignment_origins(&self) -> &[AssignmentOrigin] {
+        &self.assignment_origins
+    }
+
+    /// Variable references through which the body text was tracked.
+    pub fn reference_origins(&self) -> &[ReferenceOrigin] {
+        &self.reference_origins
+    }
+
+    /// Lexical context, outermost first.
+    pub fn context(&self) -> &[ContextFrame] {
+        &self.context.path
+    }
+}
+
+/// Source coordinates of a literal that supplied raw body text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LiteralOrigin {
+pub struct LiteralOrigin {
     literal_span: Span,
     body_span: Span,
 }
 
+impl LiteralOrigin {
+    /// Span of the whole literal, including its delimiters.
+    pub fn literal_span(&self) -> Span {
+        self.literal_span
+    }
+
+    /// Span of the raw text inside the literal.
+    pub fn body_span(&self) -> Span {
+        self.body_span
+    }
+}
+
+/// Source coordinates and spelling of an assignment that carried the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AssignmentOrigin {
+pub struct AssignmentOrigin {
     assignment_span: Span,
     target_span: Span,
     value_span: Span,
     raw_target: String,
 }
 
+impl AssignmentOrigin {
+    /// Span of the whole assignment.
+    pub fn assignment_span(&self) -> Span {
+        self.assignment_span
+    }
+
+    /// Span of the assignment target.
+    pub fn target_span(&self) -> Span {
+        self.target_span
+    }
+
+    /// Span of the assigned expression.
+    pub fn value_span(&self) -> Span {
+        self.value_span
+    }
+
+    /// Original spelling of the target, including its variable sigil.
+    pub fn raw_target(&self) -> &str {
+        &self.raw_target
+    }
+}
+
+/// Source coordinates and spelling of a variable reference that carried the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ReferenceOrigin {
+pub struct ReferenceOrigin {
     span: Span,
     raw_name: String,
 }
 
+impl ReferenceOrigin {
+    /// Span of the variable reference.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Original spelling of the reference, including its variable sigil.
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+}
+
+/// Coordinates of a discovered `Add-Type` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AddTypeSite {
+pub struct AddTypeSite {
     command_span: Span,
     name_span: Span,
     // None means strict selection failed, not that the parser lost an argument.
@@ -118,18 +373,79 @@ struct AddTypeSite {
     parameter_span: Option<Span>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Unresolved {
+impl AddTypeSite {
+    /// Span of the entire command node.
+    pub fn command_span(&self) -> Span {
+        self.command_span
+    }
+
+    /// Span of the command name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Span of the argument expression only after strict argument selection.
+    pub fn argument_span(&self) -> Option<Span> {
+        self.argument_span
+    }
+
+    /// Span of the parameter node encountered during selection, including
+    /// any bound argument. This can be present even when selection fails.
+    pub fn parameter_span(&self) -> Option<Span> {
+        self.parameter_span
+    }
+}
+
+/// A discovered site without an ordinary confirmation or a body in this record.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+pub struct Unresolved {
     site: AddTypeSite,
-    reason: DiscoveryReason,
+    reason: AddTypeReason,
     context: Context,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CoverageGap {
+impl Unresolved {
+    /// The command and any coordinates available from argument selection.
+    pub fn site(&self) -> &AddTypeSite {
+        &self.site
+    }
+
+    /// Why the analysis did not confirm this site.
+    pub fn reason(&self) -> AddTypeReason {
+        self.reason
+    }
+
+    /// Lexical context, outermost first.
+    pub fn context(&self) -> &[ContextFrame] {
+        &self.context.path
+    }
+}
+
+/// A source region where ordinary analysis or optional hypothesis coverage is limited.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+pub struct CoverageGap {
     span: Span,
-    reason: DiscoveryReason,
+    reason: AddTypeReason,
     context: Context,
+}
+
+impl CoverageGap {
+    /// Span of the region or the first site that exceeded a hypothesis cap.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Why coverage is limited here.
+    pub fn reason(&self) -> AddTypeReason {
+        self.reason
+    }
+
+    /// Lexical context, outermost first.
+    pub fn context(&self) -> &[ContextFrame] {
+        &self.context.path
+    }
 }
 
 /// All spans refer to the original input, including its BOM and UTF-8 bytes.
@@ -139,59 +455,128 @@ struct Context {
     path: Vec<ContextFrame>,
 }
 
+/// One frame in a lexical path, not evidence of invocation or scope binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ContextFrame {
+pub struct ContextFrame {
     kind: ContextKind,
     span: Span,
     status: ContextStatus,
 }
 
+impl ContextFrame {
+    /// The kind and, where available, the source name of this frame.
+    pub fn kind(&self) -> &ContextKind {
+        &self.kind
+    }
+
+    /// Span of the lexical construct represented by this frame.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Whether this frame denotes the script root or a deferred lexical body.
+    pub fn status(&self) -> ContextStatus {
+        self.status
+    }
+}
+
+/// The lexical construct recorded by a context frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ContextKind {
+#[non_exhaustive]
+pub enum ContextKind {
+    /// The original input script.
     Script,
+    /// A function or filter definition with its name.
     Function(String),
+    /// A workflow definition with its name.
     Workflow(String),
+    /// A script-block expression.
     ScriptBlock,
+    /// A block introduced by the given keyword.
     KeywordBlock(String),
+    /// A class definition with its name.
     Class(String),
+    /// A class member with its name.
     ClassMember(String),
+    /// An enum definition with its name.
     Enum(String),
 }
 
+impl ContextKind {
+    fn name_len(&self) -> usize {
+        match self {
+            Self::Script | Self::ScriptBlock => 0,
+            Self::Function(name)
+            | Self::Workflow(name)
+            | Self::KeywordBlock(name)
+            | Self::Class(name)
+            | Self::ClassMember(name)
+            | Self::Enum(name) => name.len(),
+        }
+    }
+}
+
+/// How a lexical context frame is represented, independent of any site's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContextStatus {
+#[non_exhaustive]
+pub enum ContextStatus {
+    /// The script-root frame describes source, not runtime execution.
     DiscoveryOnly,
-    // Includes separately analyzed function definitions, never an invocation.
+    /// A deferred lexical body, including separately analyzed function definitions.
     Deferred,
 }
 
+/// Why a site was not confirmed or a region has limited coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiscoveryReason {
-    PendingTransferAnalysis,
+#[non_exhaustive]
+pub enum AddTypeReason {
+    /// Strict argument selection failed.
     InvalidArguments(ArgumentReason),
+    /// The selected argument did not resolve to a supported constant string.
     UnknownValue(ValueReason),
-    PendingFunctionAnalysis,
+    /// The surrounding region is outside ordinary analysis.
     UnsupportedRegion(RegionKind),
+    /// The site was visited by source discovery without value analysis.
+    DiscoveryOnly,
+    /// A function definition was discovered but not analyzed in isolation.
+    FunctionNotAnalyzed,
+    /// The region contains a body that is only visited lexically.
     DeferredContext,
+    /// The parser does not surface complete diagnostics for the embedded fragment.
     FragmentDiagnosticsUnavailable,
+    /// Hypothesis collection reached a cap. Only used for coverage gaps.
     HypothesesTruncated(HypothesisLimit),
 }
 
+/// Why the supported `Add-Type` argument form could not be selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArgumentReason {
+#[non_exhaustive]
+pub enum ArgumentReason {
+    /// The command has no elements after the name.
     MissingArgument,
+    /// The command has more than one element after the name.
     ExtraElements,
+    /// The parameter is not the full supported `-TypeDefinition` or `-MemberDefinition` spelling.
     UnsupportedParameter,
+    /// A colon is attached to the parameter token.
     ColonParameter,
+    /// A supported parameter has no bound argument.
     MissingParameterArgument,
 }
 
+/// Why the selected expression did not yield raw literal text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ValueReason {
+#[non_exhaustive]
+pub enum ValueReason {
+    /// The string is not a supported non-interpolating literal.
     NonConstantString,
+    /// The variable has no known text in the current analysis environment.
     VariableNotKnown,
+    /// The selected expression is simple but is not a string.
     SimpleNonString,
+    /// The selected expression is outside the supported value forms.
     UnsupportedExpression,
+    /// The variable spelling or category is outside the supported local subset.
     UnsupportedVariable,
 }
 
@@ -215,7 +600,13 @@ enum WriteEffects {
 impl WriteEffects {
     fn invalidate(&self, environment: &mut Environment) {
         match self {
-            Self::Keys(keys) => environment.retain(|key, _| !keys.contains(key)),
+            // Work scales with source-derived writes, not with the surviving
+            // environment on every effects-only statement.
+            Self::Keys(keys) => {
+                for key in keys {
+                    environment.remove(key);
+                }
+            }
             Self::WholeEnvironment => environment.clear(),
         }
     }
@@ -231,7 +622,11 @@ fn is_conditional_expression(node: &Node) -> bool {
     }
 }
 
-fn summarize_conditional_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
+fn summarize_conditional_effects(
+    node: &Node,
+    tokens: &[Token],
+    budget: &AnalysisBudget,
+) -> AnalysisResult<WriteEffects> {
     use NodeKind::*;
 
     let mut keys = BTreeSet::new();
@@ -250,15 +645,15 @@ fn summarize_conditional_effects(node: &Node, tokens: &[Token]) -> WriteEffects 
                 pending.extend([right.as_ref(), left.as_ref()]);
             }
             Assignment { target, value, .. } => {
-                let Some(key) = target_key(target) else {
-                    return WriteEffects::WholeEnvironment;
+                let Some(key) = target_key(target, budget)? else {
+                    return Ok(WriteEffects::WholeEnvironment);
                 };
                 keys.insert(key);
                 pending.push(value);
             }
             Unary { op, operand } | PostfixUnary { op, operand } if op == "++" || op == "--" => {
-                let Some(key) = target_key(operand) else {
-                    return WriteEffects::WholeEnvironment;
+                let Some(key) = target_key(operand, budget)? else {
+                    return Ok(WriteEffects::WholeEnvironment);
                 };
                 keys.insert(key);
             }
@@ -268,10 +663,10 @@ fn summarize_conditional_effects(node: &Node, tokens: &[Token]) -> WriteEffects 
             _ if is_effect_free_value(node) => {}
             // Unsupported syntax dominates known keys. In particular, do not
             // infer effects by unwrapping Script/SubExpression or target leaves.
-            _ => return WriteEffects::WholeEnvironment,
+            _ => return Ok(WriteEffects::WholeEnvironment),
         }
     }
-    WriteEffects::Keys(keys)
+    Ok(WriteEffects::Keys(keys))
 }
 
 struct CatchToken<'a> {
@@ -335,7 +730,11 @@ fn is_unfiltered_catch(node: &Node, tokens: &(impl CatchTokenView + ?Sized)) -> 
         && is_braced_script(body, tokens)
 }
 
-fn summarize_control_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
+fn summarize_control_effects(
+    node: &Node,
+    tokens: &[Token],
+    budget: &AnalysisBudget,
+) -> AnalysisResult<WriteEffects> {
     use NodeKind::*;
 
     let mut keys = BTreeSet::new();
@@ -366,8 +765,8 @@ fn summarize_control_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
                 body,
             } => {
                 // The iteration target is a write, never an ordinary read leaf.
-                let Some(key) = target_key(variable) else {
-                    return WriteEffects::WholeEnvironment;
+                let Some(key) = target_key(variable, budget)? else {
+                    return Ok(WriteEffects::WholeEnvironment);
                 };
                 keys.insert(key);
                 pending.extend([body.as_ref(), iterable.as_ref()]);
@@ -392,7 +791,7 @@ fn summarize_control_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
                         .as_deref()
                         .is_some_and(|body| !is_braced_script(body, tokens))
                 {
-                    return WriteEffects::WholeEnvironment;
+                    return Ok(WriteEffects::WholeEnvironment);
                 }
                 // All bodies contribute potential writes. This does not select
                 // a handler or install the last assignment from finally.
@@ -402,29 +801,29 @@ fn summarize_control_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
             }
             Catch { body } => {
                 if !is_unfiltered_catch(node, tokens) {
-                    return WriteEffects::WholeEnvironment;
+                    return Ok(WriteEffects::WholeEnvironment);
                 }
                 pending.push(body);
             }
             _ if is_conditional_expression(node)
                 || matches!(&node.kind, Assignment { op, .. } if op == "??=") =>
             {
-                match summarize_conditional_effects(node, tokens) {
+                match summarize_conditional_effects(node, tokens, budget)? {
                     WriteEffects::Keys(conditional_keys) => keys.extend(conditional_keys),
-                    WriteEffects::WholeEnvironment => return WriteEffects::WholeEnvironment,
+                    WriteEffects::WholeEnvironment => return Ok(WriteEffects::WholeEnvironment),
                 }
             }
             Assignment { target, value, .. } => {
-                let Some(key) = target_key(target) else {
-                    return WriteEffects::WholeEnvironment;
+                let Some(key) = target_key(target, budget)? else {
+                    return Ok(WriteEffects::WholeEnvironment);
                 };
                 keys.insert(key);
                 // A supported target does not make its RHS effect-free.
                 pending.push(value);
             }
             Unary { op, operand } | PostfixUnary { op, operand } if op == "++" || op == "--" => {
-                let Some(key) = target_key(operand) else {
-                    return WriteEffects::WholeEnvironment;
+                let Some(key) = target_key(operand, budget)? else {
+                    return Ok(WriteEffects::WholeEnvironment);
                 };
                 keys.insert(key);
             }
@@ -437,115 +836,449 @@ fn summarize_control_effects(node: &Node, tokens: &[Token]) -> WriteEffects {
             // Commands (including Add-Type), provider reads, declarations,
             // interpolation and unmodeled expressions/control dominate all keys.
             // Never guess writes by walking leaves of unsupported syntax.
-            _ => return WriteEffects::WholeEnvironment,
+            _ => return Ok(WriteEffects::WholeEnvironment),
         }
     }
-    WriteEffects::Keys(keys)
+    Ok(WriteEffects::Keys(keys))
 }
 
-fn join_outcome(joined: &mut Option<Environment>, outcome: Environment) {
+fn join_outcome(
+    joined: &mut Option<Environment>,
+    outcome: Environment,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     let Some(known) = joined else {
         *joined = Some(outcome);
-        return;
+        return Ok(());
     };
+    budget.compare(known.len())?;
+    // retain visits keys in ascending order. Match both ordered maps in
+    // one pass; comparing long common name prefixes is charged too.
+    let mut outcomes = outcome.iter().peekable();
+    let mut result = Ok(());
     known.retain(|key, value| {
-        let Some(other) = outcome
-            .get(key)
-            .filter(|other| other.raw_body == value.raw_body)
-        else {
+        if result.is_err() {
             return false;
-        };
-        for origin in &other.literal_origins {
-            append_unique(&mut value.literal_origins, origin.clone());
         }
-        for origin in &other.assignment_origins {
-            append_unique(&mut value.assignment_origins, origin.clone());
+        let joined = (|| {
+            while let Some((other_key, other_value)) = outcomes.peek().copied() {
+                budget.compare(1 + key.len().min(other_key.len()))?;
+                match other_key.cmp(key) {
+                    std::cmp::Ordering::Less => {
+                        outcomes.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        outcomes.next();
+                        return join_value(value, other_value, budget);
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            Ok(false)
+        })();
+        match joined {
+            Ok(keep) => keep,
+            Err(error) => {
+                result = Err(error);
+                false
+            }
         }
-        for origin in &other.reference_origins {
-            append_unique(&mut value.reference_origins, origin.clone());
-        }
-        true
     });
+    result
 }
 
+fn join_value(
+    value: &mut LiteralValue,
+    other: &LiteralValue,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<bool> {
+    if value.raw_body.len() != other.raw_body.len() {
+        return Ok(false);
+    }
+    budget.compare(value.raw_body.len())?;
+    if value.raw_body != other.raw_body {
+        return Ok(false);
+    }
+    merge_origins(
+        &mut value.literal_origins,
+        &other.literal_origins,
+        |_| 0,
+        budget,
+    )?;
+    merge_origins(
+        &mut value.assignment_origins,
+        &other.assignment_origins,
+        |origin| origin.raw_target.len(),
+        budget,
+    )?;
+    merge_origins(
+        &mut value.reference_origins,
+        &other.reference_origins,
+        |origin| origin.raw_name.len(),
+        budget,
+    )?;
+    Ok(true)
+}
+
+fn merge_origins<T: Clone + PartialEq>(
+    origins: &mut Vec<T>,
+    incoming: &[T],
+    text_len: impl Fn(&T) -> usize,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
+    for origin in incoming {
+        let bytes = text_len(origin);
+        budget.compare_origin(origins.len(), bytes)?;
+        if !origins.contains(origin) {
+            budget.copy(1, bytes)?;
+            origins.push(origin.clone());
+        }
+    }
+    Ok(())
+}
+
+/// A syntactic region outside the supported ordinary analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegionKind {
+#[non_exhaustive]
+pub enum RegionKind {
+    /// A control-flow construct or command chain.
     ControlFlow,
+    /// An expression outside the supported transfer forms.
     Expression,
+    /// A command other than a recognized `Add-Type` form.
     OtherCommand,
+    /// A dynamic or explicit invocation form.
     Invocation,
+    /// A redirection or a command with redirections.
     Redirection,
+    /// A parameter declaration, including its attributes and defaults.
     ParameterDeclaration,
+    /// A block introduced by a keyword.
     KeywordBlock,
+    /// A workflow definition.
     Workflow,
+    /// A type declaration or member.
     Declaration,
+    /// A `using` declaration.
     Import,
+    /// A recovered error node in a fragment without a surfaced diagnostic.
     FragmentError,
+    /// A variable read outside the supported local subset.
     VariableRead,
+    /// A write outside the supported transfer forms.
     UnsupportedWrite,
 }
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
+/// The admission resource that prevented a complete ordinary report.
+///
+/// Admission limits are implementation bounds and may change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnalysisResource {
+#[non_exhaustive]
+pub enum AddTypeResource {
+    /// Bytes of the original UTF-8 input, including any BOM.
     SourceBytes,
+    /// Active guarded parser descents.
+    ParserDescents,
+    /// Nodes on a root-to-leaf syntax tree path.
+    ParserTreeHeight,
+    /// Cumulative parser diagnostic records plus their message bytes.
+    ParserDiagnosticUnits,
+    /// Cumulative ordinary analysis record units.
+    OrdinaryRecords,
+    /// Cumulative copied UTF-8 bytes in ordinary analysis.
+    OrdinaryOwnedTextBytes,
+    /// Cumulative comparison units in ordinary analysis.
+    OrdinaryComparisonUnits,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AnalysisError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrdinaryResource {
+    Records,
+    OwnedTextBytes,
+    ComparisonWork,
+}
+
+#[derive(Clone, Copy)]
+struct OrdinaryLimits {
+    records: usize,
+    owned_text_bytes: usize,
+    comparison_work: usize,
+}
+
+const ORDINARY_LIMITS: OrdinaryLimits = OrdinaryLimits {
+    records: 262_144,
+    owned_text_bytes: 16 << 20,
+    comparison_work: 16 << 20,
+};
+
+type AnalysisResult<T> = Result<T, AddTypeError>;
+
+// Invocation-wide, cumulative (not refunded on clears, branch drops or
+// function exit). A record is a queued transfer/discovery item, map/effect
+// key (including transient normalized lookups), origin, context frame or
+// finding. Copies are charged again. Plain scans of borrowed syntax (including
+// the source-child/effect stacks) only enumerate AST edges; transfer and
+// summaries do not enumerate iterations or paths. The AST height bounds
+// active conditional/function ancestry and the length of a context.
+//
+// Ordered map/set lookups, writes and effects-only invalidation are per key,
+// with bounded tree width and charged key lengths; no repeated whole-map scan
+// for an individual write. Joins additionally charge the ordered key probes,
+// equal-length body probes and worst-case provenance scans before comparisons.
+// The text cap covers raw bodies, origin spellings, names and folded keys,
+// not String/Vec capacity or standard-library sorting/tree maintenance.
+struct AnalysisBudget {
+    limits: OrdinaryLimits,
+    used: [Cell<usize>; 3],
+}
+
+impl AnalysisBudget {
+    fn new(limits: OrdinaryLimits) -> Self {
+        Self {
+            limits,
+            used: Default::default(),
+        }
+    }
+
+    fn charge(&self, resource: OrdinaryResource, additional: Option<usize>) -> AnalysisResult<()> {
+        let (limit, public_resource) = match resource {
+            OrdinaryResource::Records => (self.limits.records, AddTypeResource::OrdinaryRecords),
+            OrdinaryResource::OwnedTextBytes => (
+                self.limits.owned_text_bytes,
+                AddTypeResource::OrdinaryOwnedTextBytes,
+            ),
+            OrdinaryResource::ComparisonWork => (
+                self.limits.comparison_work,
+                AddTypeResource::OrdinaryComparisonUnits,
+            ),
+        };
+        let used = &self.used[resource as usize];
+        let total =
+            budget_total(used.get(), additional, limit).ok_or(AddTypeError::ResourceLimit {
+                resource: public_resource,
+                limit,
+            })?;
+        used.set(total);
+        Ok(())
+    }
+
+    fn records(&self, count: usize) -> AnalysisResult<()> {
+        self.charge(OrdinaryResource::Records, Some(count))
+    }
+
+    fn text(&self, bytes: usize) -> AnalysisResult<()> {
+        self.charge(OrdinaryResource::OwnedTextBytes, Some(bytes))
+    }
+
+    fn copy(&self, records: usize, bytes: usize) -> AnalysisResult<()> {
+        self.records(records)?;
+        self.text(bytes)
+    }
+
+    fn compare(&self, units: usize) -> AnalysisResult<()> {
+        self.charge(OrdinaryResource::ComparisonWork, Some(units))
+    }
+
+    fn compare_origin(&self, records: usize, probe_bytes: usize) -> AnalysisResult<()> {
+        // Charge a whole worst-case scan before contains, even if a matching
+        // span or a length mismatch will shortcut the byte comparisons.
+        self.charge(
+            OrdinaryResource::ComparisonWork,
+            probe_bytes
+                .checked_add(1)
+                .and_then(|cost| records.checked_mul(cost)),
+        )
+    }
+
+    fn clone_context(&self, context: &Context, findings: usize) -> AnalysisResult<Context> {
+        self.records(findings)?;
+        self.records(context.path.len())?;
+        for frame in &context.path {
+            self.text(frame.kind.name_len())?;
+        }
+        Ok(context.clone())
+    }
+
+    fn value_copy(&self, value: &LiteralValue) -> AnalysisResult<()> {
+        self.records(value.literal_origins.len())?;
+        self.records(value.assignment_origins.len())?;
+        self.records(value.reference_origins.len())?;
+        self.text(value.raw_body.len())?;
+        for origin in &value.assignment_origins {
+            self.text(origin.raw_target.len())?;
+        }
+        for origin in &value.reference_origins {
+            self.text(origin.raw_name.len())?;
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self, environment: &Environment) -> AnalysisResult<Environment> {
+        self.records(environment.len())?;
+        for (key, value) in environment {
+            self.text(key.len())?;
+            self.value_copy(value)?;
+        }
+        Ok(environment.clone())
+    }
+}
+
+/// An analysis failure. No partial report is returned.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+#[non_exhaustive]
+pub enum AddTypeError {
+    /// An admission limit prevented analysis from returning a report.
     ResourceLimit {
-        resource: AnalysisResource,
+        /// Which resource reached its admission boundary.
+        resource: AddTypeResource,
+        /// The configured ceiling, in units of the indicated resource.
         limit: usize,
     },
+    /// The lexer or parser reported syntax errors in admitted input.
     Syntax {
-        // Presentation order is lex, then parse; neither collection is sorted
-        // or converted to the other diagnostic type.
+        /// Native lexer diagnostics, in their original order.
         lex_errors: Vec<LexError>,
+        /// Native parser diagnostics, in their original order.
         parse_errors: Vec<ParseError>,
     },
 }
 
-impl fmt::Display for AnalysisError {
+impl fmt::Display for AddTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ResourceLimit {
-                resource: AnalysisResource::SourceBytes,
-                limit,
-            } => write!(f, "source byte limit exceeded ({limit} bytes)"),
+            Self::ResourceLimit { resource, limit } => match resource {
+                AddTypeResource::SourceBytes => {
+                    write!(f, "source byte limit exceeded ({limit} bytes)")
+                }
+                AddTypeResource::ParserDescents => {
+                    write!(
+                        f,
+                        "parser descent limit exceeded ({limit} active guarded descents)"
+                    )
+                }
+                AddTypeResource::ParserTreeHeight => {
+                    write!(
+                        f,
+                        "parser tree height limit exceeded ({limit} nodes per path)"
+                    )
+                }
+                AddTypeResource::ParserDiagnosticUnits => {
+                    write!(
+                        f,
+                        "parser diagnostic limit exceeded ({limit} records plus UTF-8 bytes)"
+                    )
+                }
+                AddTypeResource::OrdinaryRecords => {
+                    write!(f, "ordinary analysis limit exceeded ({limit} record units)")
+                }
+                AddTypeResource::OrdinaryOwnedTextBytes => {
+                    write!(
+                        f,
+                        "ordinary analysis limit exceeded ({limit} copied UTF-8 bytes)"
+                    )
+                }
+                AddTypeResource::OrdinaryComparisonUnits => {
+                    write!(
+                        f,
+                        "ordinary analysis limit exceeded ({limit} comparison units)"
+                    )
+                }
+            },
             Self::Syntax { .. } => f.write_str("source has syntax errors"),
         }
     }
 }
 
-impl std::error::Error for AnalysisError {}
+impl std::error::Error for AddTypeError {}
 
-fn analyze_add_type(source: &str, options: AnalysisOptions) -> Result<CoreReport, AnalysisError> {
-    analyze_add_type_with_source_limit(source, options, MAX_SOURCE_BYTES)
+/// Collects bounded, source-only findings for supported `Add-Type` forms.
+///
+/// This does not execute PowerShell, interpret C#, or produce edits.
+/// See the [`analysis` module](super::analysis) for the supported forms and
+/// implementation ceilings.
+///
+/// # Example
+///
+/// ```
+/// use poshtree::v2::{analyze_add_type, AddTypeOptions};
+///
+/// let source = "Add-Type 'a''b'; if ($p) { Add-Type 'Y' }";
+/// let options = AddTypeOptions::default().with_conditional_hypotheses(true);
+/// let report = analyze_add_type(source, options).unwrap();
+///
+/// assert_eq!(report.confirmed()[0].raw_body(), "a''b");
+/// assert_eq!(report.unresolved().len(), 1);
+/// assert_eq!(report.hypotheses()[0].raw_body(), "Y");
+/// ```
+///
+/// # Errors
+///
+/// Returns [`AddTypeError::Syntax`] for admitted input with native diagnostics:
+/// read the lexer vector first, then the parser vector, each in its original
+/// order. Detached fragment diagnostics are not merged into these vectors.
+/// Returns [`AddTypeError::ResourceLimit`] if a source, parser, or ordinary
+/// analysis limit is exceeded. Neither error returns any findings.
+pub fn analyze_add_type(
+    source: &str,
+    options: AddTypeOptions,
+) -> Result<AddTypeReport, AddTypeError> {
+    let options = AnalysisOptions {
+        include_hypotheses: options.include_hypotheses,
+        hypothesis_limits: HYPOTHESIS_LIMITS,
+    };
+    analyze_add_type_with_limits(source, options, MAX_SOURCE_BYTES, ORDINARY_LIMITS)
 }
 
+#[cfg(test)]
 fn analyze_add_type_with_source_limit(
     source: &str,
     options: AnalysisOptions,
     max_source_bytes: usize,
-) -> Result<CoreReport, AnalysisError> {
+) -> AnalysisResult<AddTypeReport> {
+    analyze_add_type_with_limits(source, options, max_source_bytes, ORDINARY_LIMITS)
+}
+
+fn analyze_add_type_with_limits(
+    source: &str,
+    options: AnalysisOptions,
+    max_source_bytes: usize,
+    limits: OrdinaryLimits,
+) -> AnalysisResult<AddTypeReport> {
     // Count the original UTF-8 bytes, including any BOM, before starting analysis.
     if source.len() > max_source_bytes {
-        return Err(AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+        return Err(AddTypeError::ResourceLimit {
+            resource: AddTypeResource::SourceBytes,
             limit: max_source_bytes,
         });
     }
 
+    // Lexer messages are fixed strings. Errors come from consuming scans
+    // or unwinding frames whose openers consumed bytes, not by duplicating
+    // source text in messages or retrying the same opener.
     let lexed = lex(source);
-    let parsed = parse_tokens(source, lexed.tokens);
+    let parsed = parse_analysis_tokens(source, lexed.tokens).map_err(|kind| {
+        let resource = match kind {
+            AnalysisParseLimit::Descent => AddTypeResource::ParserDescents,
+            AnalysisParseLimit::TreeHeight => AddTypeResource::ParserTreeHeight,
+            AnalysisParseLimit::DiagnosticUnits => AddTypeResource::ParserDiagnosticUnits,
+        };
+        AddTypeError::ResourceLimit {
+            resource,
+            limit: kind.limit(),
+        }
+    })?;
     if !lexed.errors.is_empty() || !parsed.errors.is_empty() {
-        return Err(AnalysisError::Syntax {
+        return Err(AddTypeError::Syntax {
             lex_errors: lexed.errors,
             parse_errors: parsed.errors,
         });
     }
 
+    let budget = AnalysisBudget::new(limits);
+    budget.records(1)?;
     let context = Context {
         path: vec![ContextFrame {
             kind: ContextKind::Script,
@@ -557,7 +1290,31 @@ fn analyze_add_type_with_source_limit(
     let mut collector = options
         .include_hypotheses
         .then(|| HypothesisCollector::new(options.hypothesis_limits));
-    let mut report = transfer(&parsed.script, &parsed.tokens, context, &mut collector);
+    let mut report = AddTypeReport {
+        confirmed: Vec::new(),
+        unresolved: Vec::new(),
+        coverage: Vec::new(),
+        hypotheses: Vec::new(),
+    };
+    transfer(
+        &parsed.script,
+        &parsed.tokens,
+        &context,
+        &mut collector,
+        &mut report,
+        &budget,
+    )?;
+    // Stable lexical presentation once, with no repeated moves/sorts of
+    // function subreports. The charged findings bound sorting and scratch.
+    report
+        .confirmed
+        .sort_by_key(|finding| finding.site.command_span.start);
+    report
+        .unresolved
+        .sort_by_key(|finding| finding.site.command_span.start);
+    report
+        .coverage
+        .sort_by_key(|gap| (gap.span.start, std::cmp::Reverse(gap.span.end)));
     if let Some(collector) = collector {
         report.hypotheses = collector.hypotheses;
     }
@@ -615,7 +1372,17 @@ impl HypothesisCollector {
         {
             return None;
         }
-        let cost = hypothesis_cost(argument, environment, context)?;
+        let value = resolve_value(argument, |name| {
+            // A command clears its environment after observation. Each key
+            // scanned here belongs to a charged insertion or snapshot, and
+            // cannot be scanned again without another materialization.
+            environment
+                .iter()
+                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+        })
+        .ok()?;
+        let add_reference = value.needs_reference();
+        let cost = hypothesis_cost(&value, add_reference, context);
         let admission = self.admit(cost);
         let (owned_text_bytes, provenance_context_records) = match admission {
             Ok(totals) => totals,
@@ -623,14 +1390,13 @@ impl HypothesisCollector {
                 self.stopped = true;
                 return Some(CoverageGap {
                     span: node.span,
-                    reason: DiscoveryReason::HypothesesTruncated(limit),
+                    reason: AddTypeReason::HypothesesTruncated(limit),
                     context: context.clone(),
                 });
             }
         };
-        // All candidate-owned copies, including the evaluator's environment
-        // clone, occur only after full borrowed admission.
-        let value = evaluate_value(argument, environment).ok()?;
+        // All candidate-owned copies occur only after full borrowed admission.
+        let value = value.into_owned(add_reference);
         self.hypotheses.push(HypothesisConditionalSite {
             site,
             reason: HypothesisReason::ConditionalSite,
@@ -678,24 +1444,13 @@ fn budget_total(used: usize, additional: Option<usize>, limit: usize) -> Option<
 }
 
 fn hypothesis_cost(
-    node: &Node,
-    environment: &Environment,
+    source: &ValueSource<'_>,
+    add_reference: bool,
     context: &Context,
-) -> Option<HypothesisCost> {
-    let node = unparen(node);
-    // Only recognize the existing evaluator's literal/known-variable cases.
-    // This measures borrowed data, without folding or constructing a value.
-    let (mut text, mut records) = match &node.kind {
-        NodeKind::StringLiteral { value, kind, .. } if is_constant_string(value, *kind) => {
-            (Some(string_inner(value, *kind).len()), Some(1usize))
-        }
-        NodeKind::Variable(raw) => {
-            // Environment keys already passed variable_key. Compare its ASCII
-            // normalization without allocating a possibly large lookup key.
-            let name = raw.strip_prefix('$')?;
-            let value = environment
-                .iter()
-                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))?;
+) -> HypothesisCost {
+    let (mut text, mut records) = match source {
+        ValueSource::Literal { raw_body, .. } => (Some(raw_body.len()), Some(1usize)),
+        ValueSource::Reference { value, raw, .. } => {
             let mut text = Some(value.raw_body.len());
             for origin in &value.assignment_origins {
                 text = text.and_then(|total| total.checked_add(origin.raw_target.len()));
@@ -709,52 +1464,39 @@ fn hypothesis_cost(
                 .checked_add(value.assignment_origins.len())
                 .and_then(|total| total.checked_add(value.reference_origins.len()));
             // Match append_unique's full-record equality, including the span.
-            if !value
-                .reference_origins
-                .iter()
-                .any(|origin| origin.span == node.span && origin.raw_name == *raw)
-            {
+            if add_reference {
                 text = text.and_then(|total| total.checked_add(raw.len()));
                 records = records.and_then(|total| total.checked_add(1));
             }
             (text, records)
         }
-        _ => return None,
     };
     records = records.and_then(|total| total.checked_add(context.path.len()));
     for frame in &context.path {
-        let name = match &frame.kind {
-            ContextKind::Script | ContextKind::ScriptBlock => "",
-            ContextKind::Function(name)
-            | ContextKind::Workflow(name)
-            | ContextKind::KeywordBlock(name)
-            | ContextKind::Class(name)
-            | ContextKind::ClassMember(name)
-            | ContextKind::Enum(name) => name,
-        };
-        text = text.and_then(|total| total.checked_add(name.len()));
+        text = text.and_then(|total| total.checked_add(frame.kind.name_len()));
     }
-    Some(HypothesisCost {
+    HypothesisCost {
         owned_text_bytes: text,
         provenance_context_records: records,
-    })
+    }
 }
 
 fn discover(
     script: &Node,
     tokens: &[Token],
-    context: Context,
-    inherited_reason: DiscoveryReason,
-) -> CoreReport {
-    use DiscoveryReason::*;
+    context: &Context,
+    inherited_reason: AddTypeReason,
+    report: &mut AddTypeReport,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
+    use AddTypeReason::*;
     use NodeKind::*;
 
-    let mut report = CoreReport::default();
     // Discovery has no recursive calls, environment, or transfer effects.
-    // Parser guards bound the tree; this stack also handles long flat chains.
-    let mut pending = vec![(script, context, inherited_reason)];
+    // Charge the queued context copies before a wide deferred body fans out.
+    let mut pending = vec![(script, budget.clone_context(context, 1)?, inherited_reason)];
     while let Some((node, context, inherited_reason)) = pending.pop() {
-        let mut child_context = context.clone();
+        let mut child_context = None;
         let mut reason = inherited_reason;
         let mut gap = None;
         match &node.kind {
@@ -791,26 +1533,28 @@ fn discover(
                     report.unresolved.push(Unresolved {
                         site,
                         reason,
-                        context: context.clone(),
+                        context: budget.clone_context(&context, 1)?,
                     });
                 }
             }
             Function { name, .. } => {
                 let workflow = first_token(node, tokens).is_some_and(|t| t.value_eq_ci("workflow"));
                 let kind = if workflow {
-                    ContextKind::Workflow(name.clone())
+                    ContextKind::Workflow
                 } else {
-                    ContextKind::Function(name.clone())
+                    ContextKind::Function
                 };
-                push_context(&mut child_context, kind, node.span);
+                child_context = Some(nested_context_for(&context, name, kind, node.span, budget)?);
                 gap = Some(if workflow {
                     UnsupportedRegion(RegionKind::Workflow)
                 } else {
-                    PendingFunctionAnalysis
+                    FunctionNotAnalyzed
                 });
             }
             ScriptBlockExpression(_) => {
                 let keyword = first_token(node, tokens).filter(|t| t.kind == TokenKind::Keyword);
+                let mut nested = budget.clone_context(&context, 0)?;
+                budget.copy(1, keyword.map_or(0, |token| token.value.len()))?;
                 let kind = if let Some(token) = keyword {
                     gap = Some(UnsupportedRegion(RegionKind::KeywordBlock));
                     ContextKind::KeywordBlock(token.value.clone())
@@ -818,30 +1562,37 @@ fn discover(
                     gap = Some(DeferredContext);
                     ContextKind::ScriptBlock
                 };
-                push_context(&mut child_context, kind, node.span);
+                push_context(&mut nested, kind, node.span);
+                child_context = Some(nested);
             }
             ClassDefinition { name, .. } => {
-                push_context(
-                    &mut child_context,
-                    ContextKind::Class(name.clone()),
+                child_context = Some(nested_context_for(
+                    &context,
+                    name,
+                    ContextKind::Class,
                     node.span,
-                );
+                    budget,
+                )?);
                 gap = Some(UnsupportedRegion(RegionKind::Declaration));
             }
             EnumDefinition { name, .. } => {
-                push_context(
-                    &mut child_context,
-                    ContextKind::Enum(name.clone()),
+                child_context = Some(nested_context_for(
+                    &context,
+                    name,
+                    ContextKind::Enum,
                     node.span,
-                );
+                    budget,
+                )?);
                 gap = Some(UnsupportedRegion(RegionKind::Declaration));
             }
             ClassMember { name, .. } => {
-                push_context(
-                    &mut child_context,
-                    ContextKind::ClassMember(name.clone()),
+                child_context = Some(nested_context_for(
+                    &context,
+                    name,
+                    ContextKind::ClassMember,
                     node.span,
-                );
+                    budget,
+                )?);
                 gap = Some(DeferredContext);
             }
             StringLiteral {
@@ -871,7 +1622,7 @@ fn discover(
                 gap = Some(UnsupportedRegion(RegionKind::ControlFlow));
             }
             Unary { op, operand } | PostfixUnary { op, operand }
-                if (op == "++" || op == "--") && target_key(operand).is_none() =>
+                if (op == "++" || op == "--") && target_name(operand).is_none() =>
             {
                 gap = Some(UnsupportedRegion(RegionKind::UnsupportedWrite));
             }
@@ -889,7 +1640,7 @@ fn discover(
                 gap = Some(UnsupportedRegion(RegionKind::Expression));
             }
             Redirection { .. } => gap = Some(UnsupportedRegion(RegionKind::Redirection)),
-            Variable(raw) if variable_key(raw).is_none() => {
+            Variable(raw) if variable_name(raw).is_none() => {
                 gap = Some(UnsupportedRegion(RegionKind::VariableRead));
             }
             Using { .. } => gap = Some(UnsupportedRegion(RegionKind::Import)),
@@ -911,10 +1662,10 @@ fn discover(
                 gap = Some(UnsupportedRegion(RegionKind::Expression));
             }
             Assignment { target, value, op }
-                if target_key(target).is_none()
+                if target_name(target).is_none()
                     || (op == "??=" && !is_effect_free_value(value)) =>
             {
-                gap = Some(UnsupportedRegion(if target_key(target).is_none() {
+                gap = Some(UnsupportedRegion(if target_name(target).is_none() {
                     RegionKind::UnsupportedWrite
                 } else {
                     RegionKind::ControlFlow
@@ -932,21 +1683,22 @@ fn discover(
             | CSharpMemberDef(_) => {}
         }
         reason = inherit_reason(reason, gap);
+        let child_context = child_context.as_ref().unwrap_or(&context);
         if let Some(gap_reason) = gap {
             report.coverage.push(CoverageGap {
                 span: node.span,
                 reason: gap_reason,
-                context: child_context.clone(),
+                context: budget.clone_context(child_context, 1)?,
             });
         }
         for child in source_children(node).into_iter().rev() {
-            pending.push((child, child_context.clone(), reason));
+            pending.push((child, budget.clone_context(child_context, 1)?, reason));
         }
     }
-    report
+    Ok(())
 }
 
-fn variable_key(raw: &str) -> Option<String> {
+fn variable_name(raw: &str) -> Option<&str> {
     let name = raw.strip_prefix('$')?;
     if name.is_empty()
         || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -958,14 +1710,23 @@ fn variable_key(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(name.to_ascii_lowercase())
+    Some(name)
 }
 
-fn target_key(node: &Node) -> Option<String> {
+fn target_name(node: &Node) -> Option<&str> {
     match &node.kind {
-        NodeKind::Variable(raw) => variable_key(raw),
+        NodeKind::Variable(raw) => variable_name(raw),
         _ => None,
     }
+}
+
+fn target_key(node: &Node, budget: &AnalysisBudget) -> AnalysisResult<Option<String>> {
+    target_name(node)
+        .map(|name| {
+            budget.copy(1, name.len())?;
+            Ok(name.to_ascii_lowercase())
+        })
+        .transpose()
 }
 
 fn is_provider_read(raw: &str) -> bool {
@@ -982,58 +1743,44 @@ fn is_provider_read(raw: &str) -> bool {
     })
 }
 
-fn append_unique<T: PartialEq>(origins: &mut Vec<T>, origin: T) {
-    // Encounter order is deterministic; repeated self-copies cannot build a
-    // recursive provenance graph or duplicate the same source step.
-    if !origins.contains(&origin) {
-        origins.push(origin);
-    }
-}
-
-fn append_report(report: &mut CoreReport, other: CoreReport) {
-    report.confirmed.extend(other.confirmed);
-    report.unresolved.extend(other.unresolved);
-    report.coverage.extend(other.coverage);
-}
-
 fn discovery_region(
     node: &Node,
     tokens: &[Token],
     context: &Context,
     region: RegionKind,
     environment: &mut Environment,
-    report: Option<&mut CoreReport>,
-) {
+    report: Option<&mut AddTypeReport>,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     environment.clear();
     if let Some(report) = report {
-        append_report(
+        discover(
+            node,
+            tokens,
+            context,
+            AddTypeReason::UnsupportedRegion(region),
             report,
-            discover(
-                node,
-                tokens,
-                context.clone(),
-                DiscoveryReason::UnsupportedRegion(region),
-            ),
-        );
+            budget,
+        )?;
     }
     // Discovery is deliberately unable to restore any values.
-    environment.clear();
+    Ok(())
 }
 
 fn transfer_discovery(
     node: &Node,
     tokens: &[Token],
-    context: Context,
-    reason: DiscoveryReason,
-    conditional: bool,
-) -> CoreReport {
+    context: &Context,
+    reason: AddTypeReason,
+    report: Option<&mut AddTypeReport>,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     // An outer conditional already discovered the complete source subtree.
     // Its silent transfers must neither duplicate sites nor confirm definitions.
-    if conditional {
-        CoreReport::default()
-    } else {
-        discover(node, tokens, context, reason)
+    if let Some(report) = report {
+        discover(node, tokens, context, reason, report, budget)?;
     }
+    Ok(())
 }
 
 fn record_command(
@@ -1041,18 +1788,19 @@ fn record_command(
     tokens: &[Token],
     context: &Context,
     environment: &Environment,
-    report: &mut CoreReport,
-) {
+    report: &mut AddTypeReport,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     let NodeKind::Command { name, elements, .. } = &node.kind else {
         unreachable!("only command completion records a command");
     };
     if !is_add_type(name) {
         report.coverage.push(CoverageGap {
             span: node.span,
-            reason: DiscoveryReason::UnsupportedRegion(RegionKind::OtherCommand),
-            context: context.clone(),
+            reason: AddTypeReason::UnsupportedRegion(RegionKind::OtherCommand),
+            context: budget.clone_context(context, 1)?,
         });
-        return;
+        return Ok(());
     }
     let mut site = AddTypeSite {
         command_span: node.span,
@@ -1060,11 +1808,13 @@ fn record_command(
         argument_span: None,
         parameter_span: None,
     };
-    let value = select_argument(elements, tokens, &mut site)
-        .map_err(DiscoveryReason::InvalidArguments)
-        .and_then(|argument| {
-            evaluate_value(argument, environment).map_err(DiscoveryReason::UnknownValue)
-        });
+    let context = budget.clone_context(context, 1)?;
+    let value = match select_argument(elements, tokens, &mut site) {
+        Ok(argument) => {
+            evaluate_value(argument, environment, budget)?.map_err(AddTypeReason::UnknownValue)
+        }
+        Err(reason) => Err(AddTypeReason::InvalidArguments(reason)),
+    };
     match value {
         Ok(value) => report.confirmed.push(Confirmed {
             site,
@@ -1072,14 +1822,15 @@ fn record_command(
             literal_origins: value.literal_origins,
             assignment_origins: value.assignment_origins,
             reference_origins: value.reference_origins,
-            context: context.clone(),
+            context,
         }),
         Err(reason) => report.unresolved.push(Unresolved {
             site,
             reason,
-            context: context.clone(),
+            context,
         }),
     }
+    Ok(())
 }
 
 fn is_ordinary_function(node: &Node, tokens: &[Token]) -> bool {
@@ -1093,9 +1844,11 @@ fn is_ordinary_function(node: &Node, tokens: &[Token]) -> bool {
 fn analyze_function(
     node: &Node,
     tokens: &[Token],
-    mut context: Context,
+    context: &Context,
     collector: &mut Option<HypothesisCollector>,
-) -> CoreReport {
+    report: &mut AddTypeReport,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     let NodeKind::Function {
         name,
         parameters,
@@ -1105,23 +1858,20 @@ fn analyze_function(
     else {
         unreachable!("only ordinary function definitions enter isolated analysis");
     };
-    push_context(&mut context, ContextKind::Function(name.clone()), node.span);
-    let mut report = CoreReport::default();
+    let context = nested_context_for(context, name, ContextKind::Function, node.span, budget)?;
     for parameter in parameters {
-        append_report(
-            &mut report,
-            discover(
-                parameter,
-                tokens,
-                context.clone(),
-                DiscoveryReason::UnsupportedRegion(RegionKind::ParameterDeclaration),
-            ),
-        );
+        discover(
+            parameter,
+            tokens,
+            &context,
+            AddTypeReason::UnsupportedRegion(RegionKind::ParameterDeclaration),
+            report,
+            budget,
+        )?;
     }
     // No parent environment is passed in or returned. Parameters (including
     // literal defaults) and captures start unknown; defaults are discovery-only.
-    append_report(&mut report, transfer(body, tokens, context, collector));
-    report
+    transfer(body, tokens, &context, collector, report, budget)
 }
 
 // An explicit work stack encodes evaluation order. Source discovery edges are
@@ -1129,9 +1879,11 @@ fn analyze_function(
 fn transfer(
     script: &Node,
     tokens: &[Token],
-    context: Context,
+    context: &Context,
     collector: &mut Option<HypothesisCollector>,
-) -> CoreReport {
+    report: &mut AddTypeReport,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<()> {
     use NodeKind::*;
 
     struct Conditional<'a> {
@@ -1156,7 +1908,7 @@ fn transfer(
     }
 
     let mut environment = Environment::new();
-    let mut report = CoreReport::default();
+    budget.records(1)?;
     let mut pending = vec![Work::Statement(script)];
     let mut after_flow = false;
     let mut conditional = false;
@@ -1164,10 +1916,12 @@ fn transfer(
         match work {
             Work::Condition(frame) => {
                 if let Some(condition) = frame.conditions.get(frame.next) {
+                    budget.records(2)?;
                     pending.push(Work::Split(frame));
                     pending.push(Work::Statement(condition));
                 } else {
                     let else_block = frame.else_block;
+                    budget.records(1 + usize::from(else_block.is_some()))?;
                     pending.push(Work::FinishConditional(frame));
                     if let Some(body) = else_block {
                         pending.push(Work::Statement(body));
@@ -1177,24 +1931,26 @@ fn transfer(
             Work::Split(mut frame) => {
                 // Conditions run only on the remaining-false prefix. Save it
                 // after effects, before a body can change its own snapshot.
-                frame.remaining_false = environment.clone();
+                frame.remaining_false = budget.snapshot(&environment)?;
                 frame.any_flow |= after_flow;
                 after_flow = false;
                 let body = &frame.blocks[frame.next];
+                budget.records(2)?;
                 pending.push(Work::Arm(frame));
                 pending.push(Work::Statement(body));
             }
             Work::Arm(mut frame) => {
-                join_outcome(&mut frame.joined, std::mem::take(&mut environment));
+                join_outcome(&mut frame.joined, std::mem::take(&mut environment), budget)?;
                 frame.any_flow |= after_flow;
                 environment = std::mem::take(&mut frame.remaining_false);
                 after_flow = false;
                 frame.next += 1;
+                budget.records(1)?;
                 pending.push(Work::Condition(frame));
             }
             Work::FinishConditional(mut frame) => {
                 // The final prefix is an outcome even without an explicit else.
-                join_outcome(&mut frame.joined, std::mem::take(&mut environment));
+                join_outcome(&mut frame.joined, std::mem::take(&mut environment), budget)?;
                 environment = frame.joined.expect("the final outcome was joined above");
                 after_flow |= frame.any_flow;
                 conditional = frame.parent_conditional;
@@ -1203,34 +1959,39 @@ fn transfer(
                 let Assignment { target, value, op } = &node.kind else {
                     unreachable!("only assignments schedule writes");
                 };
-                let value = (op == "=")
-                    .then(|| evaluate_value(value, &environment).ok())
-                    .flatten()
-                    .map(|mut constant| {
-                        let Variable(raw) = &target.kind else {
-                            unreachable!("supported targets are variables");
-                        };
-                        append_unique(
-                            &mut constant.assignment_origins,
-                            AssignmentOrigin {
-                                assignment_span: node.span,
-                                target_span: target.span,
-                                value_span: value.span,
-                                raw_target: raw.clone(),
-                            },
-                        );
-                        constant
-                    });
+                let constant = if op == "=" {
+                    evaluate_value(value, &environment, budget)?.ok()
+                } else {
+                    None
+                };
                 environment.remove(&key);
-                if let Some(value) = value {
-                    environment.insert(key, value);
+                if let Some(mut constant) = constant {
+                    let Variable(raw) = &target.kind else {
+                        unreachable!("supported targets are variables");
+                    };
+                    budget.compare_origin(constant.assignment_origins.len(), raw.len())?;
+                    if !constant.assignment_origins.iter().any(|origin| {
+                        origin.assignment_span == node.span
+                            && origin.target_span == target.span
+                            && origin.value_span == value.span
+                            && origin.raw_target == *raw
+                    }) {
+                        budget.copy(1, raw.len())?;
+                        constant.assignment_origins.push(AssignmentOrigin {
+                            assignment_span: node.span,
+                            target_span: target.span,
+                            value_span: value.span,
+                            raw_target: raw.clone(),
+                        });
+                    }
+                    environment.insert(key, constant);
                 }
             }
             Work::Command(node) => {
                 if !conditional {
-                    record_command(node, tokens, &context, &environment, &mut report);
+                    record_command(node, tokens, context, &environment, report, budget)?;
                 } else if let Some(collector) = collector {
-                    if let Some(gap) = collector.observe(node, tokens, &context, &environment) {
+                    if let Some(gap) = collector.observe(node, tokens, context, &environment) {
                         report.coverage.push(gap);
                     }
                 }
@@ -1238,72 +1999,65 @@ fn transfer(
             }
             Work::Statement(node) => {
                 if after_flow {
-                    append_report(
-                        &mut report,
-                        transfer_discovery(
-                            node,
-                            tokens,
-                            context.clone(),
-                            DiscoveryReason::UnsupportedRegion(RegionKind::ControlFlow),
-                            conditional,
-                        ),
-                    );
+                    transfer_discovery(
+                        node,
+                        tokens,
+                        context,
+                        AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow),
+                        (!conditional).then_some(report),
+                        budget,
+                    )?;
                     continue;
                 }
                 match &node.kind {
                     Script(statements) => {
+                        budget.records(statements.len())?;
                         pending.extend(statements.iter().rev().map(Work::Statement));
                     }
                     _ if is_conditional_expression(node) => {
-                        let effects = summarize_conditional_effects(node, tokens);
+                        let effects = summarize_conditional_effects(node, tokens, budget)?;
                         effects.invalidate(&mut environment);
                         let region = if matches!(node.kind, Ternary { .. }) {
                             RegionKind::ControlFlow
                         } else {
                             RegionKind::Expression
                         };
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::UnsupportedRegion(region),
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::UnsupportedRegion(region),
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                         // No inner assignment, command or definition transfers.
                         effects.invalidate(&mut environment);
                     }
                     While { .. } | DoWhile { .. } | For { .. } | ForEach { .. } => {
-                        let effects = summarize_control_effects(node, tokens);
+                        let effects = summarize_control_effects(node, tokens, budget)?;
                         effects.invalidate(&mut environment);
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::UnsupportedRegion(RegionKind::ControlFlow),
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow),
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                         // Discovery cannot install values from the header/body.
                         effects.invalidate(&mut environment);
                     }
                     Try { .. } => {
-                        let effects = summarize_control_effects(node, tokens);
+                        let effects = summarize_control_effects(node, tokens, budget)?;
                         effects.invalidate(&mut environment);
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::UnsupportedRegion(RegionKind::ControlFlow),
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow),
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                         // No body transfers, exception routing or finally restore.
                         effects.invalidate(&mut environment);
                     }
@@ -1312,18 +2066,17 @@ fn transfer(
                         blocks,
                         else_block,
                     } => {
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::UnsupportedRegion(RegionKind::ControlFlow),
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow),
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                         // Only active frames retain a prefix and an incremental
                         // join. No recursive branch transfer or path enumeration.
+                        budget.records(1)?;
                         pending.push(Work::Condition(Conditional {
                             conditions,
                             blocks,
@@ -1337,29 +2090,28 @@ fn transfer(
                         conditional = true;
                     }
                     Assignment { target, value, op } => {
-                        if let Some(key) = target_key(target) {
+                        if let Some(key) = target_key(target, budget)? {
                             if op == "??=" {
                                 // Nullness is not modeled: always kill the target
                                 // and every potential RHS write, never run the RHS.
-                                let effects = summarize_conditional_effects(node, tokens);
+                                let effects = summarize_conditional_effects(node, tokens, budget)?;
                                 effects.invalidate(&mut environment);
                                 let reason = if is_effect_free_value(value) {
-                                    DiscoveryReason::PendingTransferAnalysis
+                                    AddTypeReason::DiscoveryOnly
                                 } else {
-                                    DiscoveryReason::UnsupportedRegion(RegionKind::ControlFlow)
+                                    AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow)
                                 };
-                                append_report(
-                                    &mut report,
-                                    transfer_discovery(
-                                        node,
-                                        tokens,
-                                        context.clone(),
-                                        reason,
-                                        conditional,
-                                    ),
-                                );
+                                transfer_discovery(
+                                    node,
+                                    tokens,
+                                    context,
+                                    reason,
+                                    (!conditional).then_some(report),
+                                    budget,
+                                )?;
                                 effects.invalidate(&mut environment);
                             } else {
+                                budget.records(2)?;
                                 pending.push(Work::Write(node, key));
                                 pending.push(Work::Statement(value));
                             }
@@ -1367,27 +2119,29 @@ fn transfer(
                             discovery_region(
                                 node,
                                 tokens,
-                                &context,
+                                context,
                                 RegionKind::UnsupportedWrite,
                                 &mut environment,
-                                (!conditional).then_some(&mut report),
-                            );
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         }
                     }
                     Unary { op, operand } | PostfixUnary { op, operand }
                         if op == "++" || op == "--" =>
                     {
-                        if let Some(key) = target_key(operand) {
+                        if let Some(key) = target_key(operand, budget)? {
                             environment.remove(&key);
                         } else {
                             discovery_region(
                                 node,
                                 tokens,
-                                &context,
+                                context,
                                 RegionKind::UnsupportedWrite,
                                 &mut environment,
-                                (!conditional).then_some(&mut report),
-                            );
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         }
                     }
                     Command {
@@ -1408,12 +2162,14 @@ fn transfer(
                             discovery_region(
                                 node,
                                 tokens,
-                                &context,
+                                context,
                                 region,
                                 &mut environment,
-                                (!conditional).then_some(&mut report),
-                            );
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         } else {
+                            budget.records(1)?;
                             pending.push(Work::Command(node));
                             for element in elements.iter().rev() {
                                 let argument = match &element.kind {
@@ -1421,6 +2177,7 @@ fn transfer(
                                     _ => Some(element),
                                 };
                                 if let Some(argument) = argument {
+                                    budget.records(1)?;
                                     pending.push(Work::Statement(argument));
                                 }
                             }
@@ -1428,25 +2185,20 @@ fn transfer(
                     }
                     Function { .. } if is_ordinary_function(node, tokens) => {
                         if !conditional {
-                            append_report(
-                                &mut report,
-                                analyze_function(node, tokens, context.clone(), collector),
-                            );
+                            analyze_function(node, tokens, context, collector, report, budget)?;
                         }
                     }
                     Function { .. } => {
                         // Workflow is deferred/unsupported, not an ordinary
                         // function and not an executed barrier in its parent.
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::PendingTransferAnalysis,
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::DiscoveryOnly,
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                     }
                     ParamBlock(_)
                         if context.path.last().is_some_and(|frame| {
@@ -1456,87 +2208,77 @@ fn transfer(
                         // A body param block declares unknown inputs; neither
                         // its attributes nor defaults run in this environment.
                         // The parser places it first in the fresh function body.
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::UnsupportedRegion(
-                                    RegionKind::ParameterDeclaration,
-                                ),
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::UnsupportedRegion(RegionKind::ParameterDeclaration),
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                     }
                     ScriptBlockExpression(_)
                         if first_token(node, tokens)
                             .is_some_and(|t| t.kind == TokenKind::LBrace) =>
                     {
-                        append_report(
-                            &mut report,
-                            transfer_discovery(
-                                node,
-                                tokens,
-                                context.clone(),
-                                DiscoveryReason::PendingTransferAnalysis,
-                                conditional,
-                            ),
-                        );
+                        transfer_discovery(
+                            node,
+                            tokens,
+                            context,
+                            AddTypeReason::DiscoveryOnly,
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                     }
                     StringLiteral { value, kind, .. } => {
                         // Eligibility precedes the fragment policy: raw
                         // constants remain constants without a new decoder.
                         if is_constant_string(value, *kind) {
-                            append_report(
-                                &mut report,
-                                transfer_discovery(
-                                    node,
-                                    tokens,
-                                    context.clone(),
-                                    DiscoveryReason::PendingTransferAnalysis,
-                                    conditional,
-                                ),
-                            );
+                            transfer_discovery(
+                                node,
+                                tokens,
+                                context,
+                                AddTypeReason::DiscoveryOnly,
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         } else {
                             environment.clear();
-                            append_report(
-                                &mut report,
-                                transfer_discovery(
-                                    node,
-                                    tokens,
-                                    context.clone(),
-                                    DiscoveryReason::FragmentDiagnosticsUnavailable,
-                                    conditional,
-                                ),
-                            );
+                            transfer_discovery(
+                                node,
+                                tokens,
+                                context,
+                                AddTypeReason::FragmentDiagnosticsUnavailable,
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                             environment.clear();
                         }
                     }
-                    Variable(raw) if variable_key(raw).is_none() => {
+                    Variable(raw) if variable_name(raw).is_none() => {
                         if is_provider_read(raw) {
                             discovery_region(
                                 node,
                                 tokens,
-                                &context,
+                                context,
                                 RegionKind::VariableRead,
                                 &mut environment,
-                                (!conditional).then_some(&mut report),
-                            );
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         } else {
-                            append_report(
-                                &mut report,
-                                transfer_discovery(
-                                    node,
-                                    tokens,
-                                    context.clone(),
-                                    DiscoveryReason::PendingTransferAnalysis,
-                                    conditional,
-                                ),
-                            );
+                            transfer_discovery(
+                                node,
+                                tokens,
+                                context,
+                                AddTypeReason::DiscoveryOnly,
+                                (!conditional).then_some(report),
+                                budget,
+                            )?;
                         }
                     }
                     Paren(_) if is_simple_value(node) => {
+                        budget.records(1)?;
                         pending.push(Work::Statement(unparen(node)));
                     }
                     Variable(_) | Number(_) | TypeExpression(_) | BareWord(_)
@@ -1565,29 +2307,18 @@ fn transfer(
                         discovery_region(
                             node,
                             tokens,
-                            &context,
+                            context,
                             region,
                             &mut environment,
-                            (!conditional).then_some(&mut report),
-                        );
+                            (!conditional).then_some(report),
+                            budget,
+                        )?;
                     }
                 }
             }
         }
     }
-    // Presentation is lexical, not an assertion that nested arguments execute
-    // after their command. Transfers above have already honored RHS/argument
-    // timing; provenance retains its own deterministic encounter order.
-    report
-        .confirmed
-        .sort_by_key(|finding| finding.site.command_span.start);
-    report
-        .unresolved
-        .sort_by_key(|finding| finding.site.command_span.start);
-    report
-        .coverage
-        .sort_by_key(|gap| (gap.span.start, std::cmp::Reverse(gap.span.end)));
-    report
+    Ok(())
 }
 
 fn is_simple_value(node: &Node) -> bool {
@@ -1654,7 +2385,60 @@ fn unparen(mut node: &Node) -> &Node {
     node
 }
 
-fn evaluate_value(node: &Node, environment: &Environment) -> Result<LiteralValue, ValueReason> {
+enum ValueSource<'a> {
+    Literal {
+        raw_body: &'a str,
+        origin: LiteralOrigin,
+    },
+    Reference {
+        value: &'a LiteralValue,
+        span: Span,
+        raw: &'a str,
+    },
+}
+
+impl ValueSource<'_> {
+    fn needs_reference(&self) -> bool {
+        match self {
+            Self::Literal { .. } => false,
+            Self::Reference { value, span, raw } => !has_reference(value, *span, raw),
+        }
+    }
+
+    fn into_owned(self, add_reference: bool) -> LiteralValue {
+        match self {
+            Self::Literal { raw_body, origin } => LiteralValue {
+                raw_body: raw_body.to_owned(),
+                literal_origins: vec![origin],
+                assignment_origins: vec![],
+                reference_origins: vec![],
+            },
+            Self::Reference { value, span, raw } => {
+                let mut owned = value.clone();
+                // Keep encounter order and deduplicate the full record.
+                if add_reference {
+                    owned.reference_origins.push(ReferenceOrigin {
+                        span,
+                        raw_name: raw.to_owned(),
+                    });
+                }
+                owned
+            }
+        }
+    }
+}
+
+fn has_reference(value: &LiteralValue, span: Span, raw: &str) -> bool {
+    value
+        .reference_origins
+        .iter()
+        .any(|origin| origin.span == span && origin.raw_name == raw)
+}
+
+fn resolve_value<'a>(
+    node: &'a Node,
+    lookup: impl FnOnce(&str) -> Option<&'a LiteralValue>,
+) -> Result<ValueSource<'a>, ValueReason> {
     // Parentheses alone preserve the selected expression's value. In
     // particular, do not unwrap Script, Pipeline, or SubExpression nodes.
     let node = unparen(node);
@@ -1663,36 +2447,56 @@ fn evaluate_value(node: &Node, environment: &Environment) -> Result<LiteralValue
             if !is_constant_string(value, *kind) {
                 return Err(ValueReason::NonConstantString);
             }
-            Ok(LiteralValue {
-                raw_body: string_inner(value, *kind).to_string(),
-                literal_origins: vec![LiteralOrigin {
+            Ok(ValueSource::Literal {
+                raw_body: string_inner(value, *kind),
+                origin: LiteralOrigin {
                     literal_span: node.span,
                     body_span: body_span(value, *kind, node.span),
-                }],
-                assignment_origins: vec![],
-                reference_origins: vec![],
+                },
             })
         }
         NodeKind::Variable(raw) => {
-            let key = variable_key(raw).ok_or(ValueReason::UnsupportedVariable)?;
-            let mut value = environment
-                .get(&key)
-                .cloned()
-                .ok_or(ValueReason::VariableNotKnown)?;
-            append_unique(
-                &mut value.reference_origins,
-                ReferenceOrigin {
-                    span: node.span,
-                    raw_name: raw.clone(),
-                },
-            );
-            Ok(value)
+            let name = variable_name(raw).ok_or(ValueReason::UnsupportedVariable)?;
+            let value = lookup(name).ok_or(ValueReason::VariableNotKnown)?;
+            Ok(ValueSource::Reference {
+                value,
+                span: node.span,
+                raw,
+            })
         }
         NodeKind::Number(_) | NodeKind::TypeExpression(_) | NodeKind::BareWord(_) => {
             Err(ValueReason::SimpleNonString)
         }
         _ => Err(ValueReason::UnsupportedExpression),
     }
+}
+
+fn evaluate_value(
+    node: &Node,
+    environment: &Environment,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<Result<LiteralValue, ValueReason>> {
+    let key = target_key(unparen(node), budget)?;
+    let source = match resolve_value(node, |_| key.as_ref().and_then(|key| environment.get(key))) {
+        Ok(source) => source,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let add_reference = match &source {
+        ValueSource::Literal { raw_body, .. } => {
+            budget.copy(1, raw_body.len())?;
+            false
+        }
+        ValueSource::Reference { value, raw, .. } => {
+            budget.value_copy(value)?;
+            budget.compare_origin(value.reference_origins.len(), raw.len())?;
+            let add_reference = source.needs_reference();
+            if add_reference {
+                budget.copy(1, raw.len())?;
+            }
+            add_reference
+        }
+    };
+    Ok(Ok(source.into_owned(add_reference)))
 }
 
 fn first_token<'a>(node: &Node, tokens: &'a [Token]) -> Option<&'a Token> {
@@ -1710,8 +2514,21 @@ fn push_context(context: &mut Context, kind: ContextKind, span: Span) {
     });
 }
 
-fn inherit_reason(inherited: DiscoveryReason, local: Option<DiscoveryReason>) -> DiscoveryReason {
-    if inherited == DiscoveryReason::PendingTransferAnalysis {
+fn nested_context_for(
+    context: &Context,
+    name: &str,
+    kind: impl FnOnce(String) -> ContextKind,
+    span: Span,
+    budget: &AnalysisBudget,
+) -> AnalysisResult<Context> {
+    let mut nested = budget.clone_context(context, 0)?;
+    budget.copy(1, name.len())?;
+    push_context(&mut nested, kind(name.to_owned()), span);
+    Ok(nested)
+}
+
+fn inherit_reason(inherited: AddTypeReason, local: Option<AddTypeReason>) -> AddTypeReason {
+    if inherited == AddTypeReason::DiscoveryOnly {
         local.unwrap_or(inherited)
     } else {
         inherited
@@ -1858,11 +2675,326 @@ fn source_children(node: &Node) -> Vec<&Node> {
 }
 
 #[cfg(test)]
+mod public_contract_tests {
+    use crate::v2::analysis::{
+        AddTypeReason, AddTypeResource, AddTypeSite, ArgumentReason, AssignmentOrigin,
+        ContextFrame, ContextKind, ContextStatus, HypothesisReason, LiteralOrigin, ReferenceOrigin,
+        RegionKind,
+    };
+    use crate::v2::{
+        analyze_add_type, AddTypeError, AddTypeOptions, AddTypeReport, LexError, ParseError, Span,
+    };
+
+    fn site_spans(site: &AddTypeSite) -> (Span, Span, Option<Span>, Option<Span>) {
+        (
+            site.command_span(),
+            site.name_span(),
+            site.argument_span(),
+            site.parameter_span(),
+        )
+    }
+
+    fn context_frames(context: &[ContextFrame]) -> Vec<(&ContextKind, Span, ContextStatus)> {
+        context
+            .iter()
+            .map(|frame| (frame.kind(), frame.span(), frame.status()))
+            .collect()
+    }
+
+    fn literal_spans(origin: &LiteralOrigin) -> (Span, Span) {
+        (origin.literal_span(), origin.body_span())
+    }
+
+    fn assignment_details(origin: &AssignmentOrigin) -> (Span, Span, Span, &str) {
+        (
+            origin.assignment_span(),
+            origin.target_span(),
+            origin.value_span(),
+            origin.raw_target(),
+        )
+    }
+
+    fn reference_details(origin: &ReferenceOrigin) -> (Span, &str) {
+        (origin.span(), origin.raw_name())
+    }
+
+    #[test]
+    fn analyze_add_type_confirmation_retains_parameter_spans_and_origins_after_source_drop() {
+        let report: AddTypeReport = {
+            let source =
+                String::from("\u{feff}function f { $a='é'; Add-Type -MemberDefinition ($A) }");
+
+            analyze_add_type(&source, AddTypeOptions::default()).unwrap()
+        };
+
+        let [confirmed] = report.confirmed() else {
+            panic!("expected one confirmation, got {:?}", report.confirmed());
+        };
+        assert_eq!(
+            (site_spans(confirmed.site()), confirmed.raw_body()),
+            (
+                (
+                    Span::new(25, 56),
+                    Span::new(25, 33),
+                    Some(Span::new(52, 56)),
+                    Some(Span::new(34, 56)),
+                ),
+                "é",
+            )
+        );
+        assert_eq!(
+            (
+                confirmed
+                    .literal_origins()
+                    .iter()
+                    .map(literal_spans)
+                    .collect::<Vec<_>>(),
+                confirmed
+                    .assignment_origins()
+                    .iter()
+                    .map(assignment_details)
+                    .collect::<Vec<_>>(),
+                confirmed
+                    .reference_origins()
+                    .iter()
+                    .map(reference_details)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                vec![(Span::new(19, 23), Span::new(20, 22))],
+                vec![(
+                    Span::new(16, 23),
+                    Span::new(16, 18),
+                    Span::new(19, 23),
+                    "$a"
+                )],
+                vec![(Span::new(53, 55), "$A")],
+            )
+        );
+        assert_eq!(
+            context_frames(confirmed.context()),
+            [
+                (
+                    &ContextKind::Script,
+                    Span::new(0, 58),
+                    ContextStatus::DiscoveryOnly
+                ),
+                (
+                    &ContextKind::Function("f".into()),
+                    Span::new(3, 58),
+                    ContextStatus::Deferred
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn analyze_add_type_rejected_parameter_retains_parameter_span_but_not_argument_span() {
+        let source = "Add-Type -Member 'é'";
+
+        let report = analyze_add_type(source, AddTypeOptions::default()).unwrap();
+
+        let [unresolved] = report.unresolved() else {
+            panic!(
+                "expected one unresolved site, got {:?}",
+                report.unresolved()
+            );
+        };
+        assert_eq!(
+            (
+                site_spans(unresolved.site()),
+                unresolved.reason(),
+                context_frames(unresolved.context()),
+            ),
+            (
+                (
+                    Span::new(0, 21),
+                    Span::new(0, 8),
+                    None,
+                    Some(Span::new(9, 21))
+                ),
+                AddTypeReason::InvalidArguments(ArgumentReason::UnsupportedParameter),
+                vec![(
+                    &ContextKind::Script,
+                    Span::new(0, 21),
+                    ContextStatus::DiscoveryOnly
+                )],
+            )
+        );
+    }
+
+    const CONDITIONAL_SOURCE: &str = "$a='é'; if ($p) { Add-Type ($A) }";
+
+    #[test]
+    fn analyze_add_type_default_options_leave_conditional_site_unresolved_without_hypothesis() {
+        let source = CONDITIONAL_SOURCE;
+
+        let report = analyze_add_type(source, AddTypeOptions::default()).unwrap();
+
+        assert_eq!(
+            (
+                report.confirmed().len(),
+                report.unresolved().len(),
+                report.hypotheses().len()
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            report.unresolved()[0].reason(),
+            AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow)
+        );
+    }
+
+    #[test]
+    fn analyze_add_type_enabled_options_report_conditional_text_and_origins_separately() {
+        let options = AddTypeOptions::default().with_conditional_hypotheses(true);
+
+        let report = analyze_add_type(CONDITIONAL_SOURCE, options).unwrap();
+
+        let [hypothesis] = report.hypotheses() else {
+            panic!("expected one hypothesis, got {:?}", report.hypotheses());
+        };
+        assert_eq!(
+            (
+                site_spans(hypothesis.site()),
+                hypothesis.reason(),
+                hypothesis.raw_body(),
+                report.confirmed().len(),
+                report.unresolved().len(),
+            ),
+            (
+                (
+                    Span::new(19, 32),
+                    Span::new(19, 27),
+                    Some(Span::new(28, 32)),
+                    None
+                ),
+                HypothesisReason::ConditionalSite,
+                "é",
+                0,
+                1,
+            )
+        );
+        assert_eq!(
+            (
+                hypothesis
+                    .literal_origins()
+                    .iter()
+                    .map(literal_spans)
+                    .collect::<Vec<_>>(),
+                hypothesis
+                    .assignment_origins()
+                    .iter()
+                    .map(assignment_details)
+                    .collect::<Vec<_>>(),
+                hypothesis
+                    .reference_origins()
+                    .iter()
+                    .map(reference_details)
+                    .collect::<Vec<_>>(),
+                context_frames(hypothesis.context()),
+            ),
+            (
+                vec![(Span::new(3, 7), Span::new(4, 6))],
+                vec![(Span::new(0, 7), Span::new(0, 2), Span::new(3, 7), "$a")],
+                vec![(Span::new(29, 31), "$A")],
+                vec![(
+                    &ContextKind::Script,
+                    Span::new(0, 34),
+                    ContextStatus::DiscoveryOnly
+                )],
+            )
+        );
+    }
+
+    #[test]
+    fn analyze_add_type_disabling_hypotheses_reports_only_ordinary_coverage() {
+        let on = AddTypeOptions::default().with_conditional_hypotheses(true);
+        let off = on.with_conditional_hypotheses(false);
+        let source = "if ($p) { Add-Type 'é' }";
+
+        let report = analyze_add_type(source, off).unwrap();
+
+        let [gap] = report.coverage() else {
+            panic!("expected one coverage gap, got {:?}", report.coverage());
+        };
+        assert!(report.hypotheses().is_empty(), "{:?}", report.hypotheses());
+        assert_eq!(
+            (gap.span(), gap.reason(), context_frames(gap.context())),
+            (
+                Span::new(0, 25),
+                AddTypeReason::UnsupportedRegion(RegionKind::ControlFlow),
+                vec![(
+                    &ContextKind::Script,
+                    Span::new(0, 25),
+                    ContextStatus::DiscoveryOnly
+                )],
+            )
+        );
+    }
+
+    #[test]
+    fn analyze_add_type_malformed_tail_returns_movable_native_diagnostics_not_findings() {
+        let source = "\u{feff}Add-Type 'é'; try { 'λ";
+
+        let result = analyze_add_type(source, AddTypeOptions::default());
+
+        let Err(AddTypeError::Syntax {
+            lex_errors,
+            parse_errors,
+        }) = result
+        else {
+            panic!("expected native syntax diagnostics, got {result:?}");
+        };
+        assert_eq!(
+            (lex_errors, parse_errors),
+            (
+                vec![LexError {
+                    span: Span::new(24, 27),
+                    message: "unterminated string".into(),
+                }],
+                vec![ParseError {
+                    span: Span::new(27, 27),
+                    message: "expected '}'".into(),
+                }],
+            )
+        );
+    }
+
+    #[test]
+    fn analyze_add_type_excess_descent_returns_only_resource_and_limit() {
+        let source = format!("Add-Type 'X'; {}1", "! ".repeat(30));
+
+        let result = analyze_add_type(&source, AddTypeOptions::default());
+
+        let Err(AddTypeError::ResourceLimit { resource, limit }) = result else {
+            panic!("expected resource refusal, got {result:?}");
+        };
+        assert_eq!((resource, limit), (AddTypeResource::ParserDescents, 32));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use super::{
+        AddTypeError as AnalysisError, AddTypeReason as DiscoveryReason,
+        AddTypeReport as CoreReport,
+    };
 
     fn analyze_add_type(source: &str) -> Result<CoreReport, AnalysisError> {
-        super::analyze_add_type(source, AnalysisOptions::default())
+        super::analyze_add_type(source, AddTypeOptions::default())
+    }
+
+    fn analyze_with_hypothesis_limits(
+        source: &str,
+        options: AnalysisOptions,
+    ) -> AnalysisResult<CoreReport> {
+        analyze_add_type_with_source_limit(source, options, MAX_SOURCE_BYTES)
+    }
+
+    fn conditional_hypotheses() -> AddTypeOptions {
+        AddTypeOptions::default().with_conditional_hypotheses(true)
     }
 
     fn hypothesis_options() -> AnalysisOptions {
@@ -1870,6 +3002,565 @@ mod tests {
             include_hypotheses: true,
             ..AnalysisOptions::default()
         }
+    }
+
+    fn ordinary_resource_error(resource: AddTypeResource, limit: usize) -> AnalysisError {
+        AnalysisError::ResourceLimit { resource, limit }
+    }
+
+    fn analyze_with_ordinary_limits(
+        source: &str,
+        options: AnalysisOptions,
+        limits: OrdinaryLimits,
+    ) -> AnalysisResult<CoreReport> {
+        analyze_add_type_with_limits(source, options, MAX_SOURCE_BYTES, limits)
+    }
+
+    const WIDE_COMMAND: &str = "Get-X; ";
+
+    #[test]
+    fn ordinary_record_budget_at_wide_body_limit_returns_all_gaps() {
+        let source = WIDE_COMMAND.repeat(32);
+        // Script frame + script work item, then one statement, one command
+        // completion, one gap and one gap context frame per command.
+        let limits = OrdinaryLimits {
+            records: 130,
+            ..ORDINARY_LIMITS
+        };
+        let expected = CoreReport {
+            coverage: (0..32)
+                .map(|i| gap(224, (7 * i, 7 * i + 5), RegionKind::OtherCommand))
+                .collect(),
+            ..CoreReport::default()
+        };
+
+        let actual = analyze_with_ordinary_limits(&source, AnalysisOptions::default(), limits);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_record_budget_one_short_refuses_whole_wide_body_report() {
+        let source = WIDE_COMMAND.repeat(32);
+        let limits = OrdinaryLimits {
+            records: 129,
+            ..ORDINARY_LIMITS
+        };
+
+        let actual = analyze_with_ordinary_limits(&source, AnalysisOptions::default(), limits);
+
+        assert_eq!(
+            actual,
+            Err(ordinary_resource_error(
+                AddTypeResource::OrdinaryRecords,
+                129
+            ))
+        );
+    }
+
+    const REPEATED_VALUE_SOURCE: &str = "$a='é'; $a=$a; Add-Type $a";
+
+    #[test]
+    fn ordinary_text_budget_counts_each_utf8_value_copy_and_keeps_origin_order() {
+        // Initial assignment owns 5 bytes (key/body/target). Self-copy adds
+        // 10 (including the lookup key and old origin), final lookup adds 11.
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 26,
+            ..ORDINARY_LIMITS
+        };
+        let expected = CoreReport {
+            confirmed: vec![known(
+                27,
+                positional((16, 27), (16, 24), (25, 27)),
+                "é",
+                literal((3, 7), (4, 6)),
+                vec![
+                    assignment((0, 7), (0, 2), (3, 7), "$a"),
+                    assignment((9, 14), (9, 11), (12, 14), "$a"),
+                ],
+                vec![reference((12, 14), "$a"), reference((25, 27), "$a")],
+            )],
+            ..CoreReport::default()
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(REPEATED_VALUE_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_text_budget_one_short_refuses_repeated_value_copy() {
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 25,
+            ..ORDINARY_LIMITS
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(REPEATED_VALUE_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(
+            actual,
+            Err(ordinary_resource_error(
+                AddTypeResource::OrdinaryOwnedTextBytes,
+                25
+            ))
+        );
+    }
+
+    const EMPTY_ARMS_SOURCE: &str = "$a='é'; if ($p) {} elseif ($q) {}; Add-Type ''";
+
+    #[test]
+    fn ordinary_text_budget_at_snapshot_limit_still_reports_later_literal() {
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 15,
+            ..ORDINARY_LIMITS
+        };
+        let expected = CoreReport {
+            confirmed: vec![known(
+                47,
+                positional((36, 47), (36, 44), (45, 47)),
+                "",
+                literal((45, 47), (46, 46)),
+                vec![],
+                vec![],
+            )],
+            coverage: vec![gap(47, (9, 34), RegionKind::ControlFlow)],
+            ..CoreReport::default()
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(EMPTY_ARMS_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_text_budget_charges_second_snapshot_even_when_outcomes_are_identical() {
+        // 5 bytes for the initial value with key, then 5 for each snapshot.
+        // This must refuse before copying the second snapshot, not at a later
+        // finding: the trailing command only uses a direct, empty body.
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 14,
+            ..ORDINARY_LIMITS
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(EMPTY_ARMS_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(
+            actual,
+            Err(ordinary_resource_error(
+                AddTypeResource::OrdinaryOwnedTextBytes,
+                14
+            ))
+        );
+    }
+
+    const EQUAL_JOIN_SOURCE: &str = "$a='X'; if ($p) { $a='X' }; Add-Type $a";
+
+    #[test]
+    fn ordinary_comparison_budget_at_equal_join_limit_preserves_both_branch_origins() {
+        // One surviving entry, two key units, one body byte, one literal
+        // probe, three assignment probe units; no inherited references.
+        let limits = OrdinaryLimits {
+            comparison_work: 8,
+            ..ORDINARY_LIMITS
+        };
+        let expected = CoreReport {
+            confirmed: vec![Confirmed {
+                site: positional((28, 39), (28, 36), (37, 39)),
+                raw_body: "X".into(),
+                literal_origins: vec![literal((21, 24), (22, 23)), literal((3, 6), (4, 5))],
+                assignment_origins: vec![
+                    assignment((18, 24), (18, 20), (21, 24), "$a"),
+                    assignment((0, 6), (0, 2), (3, 6), "$a"),
+                ],
+                reference_origins: vec![reference((37, 39), "$a")],
+                context: script_context(39),
+            }],
+            coverage: vec![gap(39, (8, 26), RegionKind::ControlFlow)],
+            ..CoreReport::default()
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(EQUAL_JOIN_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_comparison_budget_one_short_refuses_equal_join_instead_of_losing_origin() {
+        let limits = OrdinaryLimits {
+            comparison_work: 7,
+            ..ORDINARY_LIMITS
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(EQUAL_JOIN_SOURCE, AnalysisOptions::default(), limits);
+
+        assert_eq!(
+            actual,
+            Err(ordinary_resource_error(
+                AddTypeResource::OrdinaryComparisonUnits,
+                7
+            ))
+        );
+    }
+
+    const DEFERRED_FAN_OUT_SOURCE: &str = "workflow abc { one; two }";
+
+    #[test]
+    fn ordinary_text_budget_at_deferred_context_limit_preserves_all_gaps() {
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 27,
+            ..ORDINARY_LIMITS
+        };
+        let context = nested_context(
+            script_context(25),
+            ContextKind::Workflow("abc".into()),
+            (0, 25),
+        );
+        let expected = CoreReport {
+            coverage: [
+                ((0, 25), RegionKind::Workflow),
+                ((15, 18), RegionKind::OtherCommand),
+                ((20, 23), RegionKind::OtherCommand),
+            ]
+            .map(|((start, end), region)| CoverageGap {
+                span: Span::new(start, end),
+                reason: DiscoveryReason::UnsupportedRegion(region),
+                context: context.clone(),
+            })
+            .into(),
+            ..CoreReport::default()
+        };
+
+        let actual = analyze_with_ordinary_limits(
+            DEFERRED_FAN_OUT_SOURCE,
+            AnalysisOptions::default(),
+            limits,
+        );
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_text_budget_charges_deferred_context_fan_out() {
+        // 'abc' fits alone. Its nine separate copies (new frame, workflow
+        // gap, body, two commands, two command gaps and two name children)
+        // require 27 UTF-8 bytes even though discovery evaluates no values.
+        let limits = OrdinaryLimits {
+            owned_text_bytes: 26,
+            ..ORDINARY_LIMITS
+        };
+
+        let actual = analyze_with_ordinary_limits(
+            DEFERRED_FAN_OUT_SOURCE,
+            AnalysisOptions::default(),
+            limits,
+        );
+
+        assert_eq!(
+            actual,
+            Err(ordinary_resource_error(
+                AddTypeResource::OrdinaryOwnedTextBytes,
+                26
+            ))
+        );
+    }
+
+    #[test]
+    fn ordinary_nested_functions_at_tree_limit_keep_lexical_context_on_harness_stack() {
+        // Script + 14 pairs of Function/Script + Command/Paren/Literal.
+        let source = "function f { ".repeat(14) + "Add-Type ('é')" + &" }".repeat(14);
+        let mut expected = known(
+            225,
+            positional((182, 197), (182, 190), (191, 197)),
+            "é",
+            literal((192, 196), (193, 195)),
+            vec![],
+            vec![],
+        );
+        expected.context.path.extend((0..14).map(|i| ContextFrame {
+            kind: ContextKind::Function("f".into()),
+            span: Span::new(13 * i, 225 - 2 * i),
+            status: ContextStatus::Deferred,
+        }));
+        let expected = CoreReport {
+            confirmed: vec![expected],
+            ..CoreReport::default()
+        };
+
+        // Entry also drops the parsed tree on this same normal stack.
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn ordinary_nested_functions_over_tree_limit_refuse_and_drop_on_harness_stack() {
+        let source = "function f { ".repeat(15) + "Add-Type ('é')" + &" }".repeat(15);
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(
+            actual,
+            Err(parse_limit_error(AddTypeResource::ParserTreeHeight))
+        );
+    }
+
+    const DIAGNOSTIC_WIDTH: usize = 6232;
+
+    fn diagnostic_budget_source(detached_errors: usize) -> String {
+        "Add-Type 'X'; ".to_owned()
+            + &"1 + );".repeat(DIAGNOSTIC_WIDTH)
+            + "\""
+            + &"$(1 +)".repeat(detached_errors)
+            + "\""
+    }
+
+    #[test]
+    fn parser_diagnostic_budget_at_limit_preserves_every_native_top_level_error() {
+        // 6232 unexpected ')' records × (20 bytes + 1) and ten detached
+        // unexpected EOF records × (19 bytes + 1) = 131072. Detached errors
+        // spend the same budget, but are not promoted to top-level syntax.
+        let source = diagnostic_budget_source(10);
+        let expected = AnalysisError::Syntax {
+            lex_errors: vec![],
+            parse_errors: (0..6232)
+                .map(|i| ParseError {
+                    message: "unexpected token ')'".into(),
+                    span: Span::new(18 + 6 * i, 19 + 6 * i),
+                })
+                .collect(),
+        };
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Err(expected));
+    }
+
+    #[test]
+    fn parser_diagnostic_budget_first_excess_in_detached_parse_returns_no_report() {
+        let source = diagnostic_budget_source(11);
+        let expected = AnalysisError::ResourceLimit {
+            resource: AddTypeResource::ParserDiagnosticUnits,
+            limit: 131_072,
+        };
+
+        let actual = super::analyze_add_type(&source, conditional_hypotheses());
+
+        assert_eq!(actual, Err(expected));
+    }
+
+    #[test]
+    fn ordinary_and_hypothesis_budgets_keep_bom_utf8_site_at_runtime_entry() {
+        let site = positional((13, 26), (13, 21), (22, 26));
+        let ordinary = CoreReport {
+            unresolved: vec![conditional_site(28, site.clone())],
+            coverage: vec![gap(28, (3, 28), RegionKind::ControlFlow)],
+            ..CoreReport::default()
+        };
+        let enabled = CoreReport {
+            hypotheses: vec![literal_hypothesis(
+                site,
+                "é",
+                literal((22, 26), (23, 25)),
+                script_context(28),
+            )],
+            ..ordinary.clone()
+        };
+
+        let actual = [
+            analyze_add_type(SOURCE_ADMISSION_BOM_CONDITIONAL),
+            super::analyze_add_type(SOURCE_ADMISSION_BOM_CONDITIONAL, conditional_hypotheses()),
+        ];
+
+        assert_eq!(actual, [Ok(ordinary), Ok(enabled)]);
+    }
+
+    #[test]
+    fn hypothesis_truncation_gap_does_not_spend_the_last_ordinary_record() {
+        // 3 script setup units, 16 discovery units (six queued nodes and
+        // two findings, each with a context), and 10 conditional work items.
+        let limits = OrdinaryLimits {
+            records: 29,
+            owned_text_bytes: 0,
+            ..ORDINARY_LIMITS
+        };
+        let options = AnalysisOptions {
+            hypothesis_limits: HypothesisLimits {
+                owned_text_bytes: 0,
+                ..AnalysisOptions::default().hypothesis_limits
+            },
+            ..hypothesis_options()
+        };
+        let expected = CoreReport {
+            unresolved: vec![conditional_site(
+                28,
+                positional((13, 26), (13, 21), (22, 26)),
+            )],
+            coverage: vec![
+                gap(28, (3, 28), RegionKind::ControlFlow),
+                hypothesis_truncation(
+                    (13, 26),
+                    HypothesisLimit::OwnedTextBytes,
+                    script_context(28),
+                ),
+            ],
+            ..CoreReport::default()
+        };
+
+        let actual =
+            analyze_with_ordinary_limits(SOURCE_ADMISSION_BOM_CONDITIONAL, options, limits);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    fn parse_limit_error(resource: AddTypeResource) -> AnalysisError {
+        AnalysisError::ResourceLimit {
+            resource,
+            limit: 32,
+        }
+    }
+
+    #[test]
+    fn source_admission_at_descent_limit_preserves_later_literal_finding() {
+        // 1 statement + 1 ternary entry + 29 unary edges + 1 primary.
+        let source = format!("{}1; Add-Type 'X'", "! ".repeat(29));
+        let expected = CoreReport {
+            confirmed: vec![known(
+                73,
+                positional((61, 73), (61, 69), (70, 73)),
+                "X",
+                literal((70, 73), (71, 72)),
+                vec![],
+                vec![],
+            )],
+            coverage: (0..29)
+                .map(|i| gap(73, (2 * i, 59), RegionKind::Expression))
+                .collect(),
+            ..CoreReport::default()
+        };
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn source_admission_refuses_first_excess_recursive_expression_descent() {
+        let cases = [
+            format!("{}1", "! ".repeat(30)),
+            format!("{}1", "[int]".repeat(30)),
+            format!("{}1", "1,".repeat(30)),
+            format!("{}1", "1 ? 2 : ".repeat(30)),
+            // A bracket type goes straight to postfix, bypassing primary.
+            format!("{}1{}", "[int]::F(".repeat(30), ")".repeat(30)),
+        ];
+
+        for expression in cases {
+            let source = format!("Add-Type 'X'; {expression}");
+            let actual = analyze_add_type(&source);
+            assert_eq!(
+                actual,
+                Err(parse_limit_error(AddTypeResource::ParserDescents)),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_admission_refuses_first_excess_flat_tree_height_including_root() {
+        let cases = [
+            format!("1{}", " + 1".repeat(31)),
+            format!("1{}", "*2".repeat(31)),
+            format!("$a{}", "[0]".repeat(31)),
+            format!("$a{}", " && $a".repeat(31)),
+        ];
+
+        for source in cases {
+            let actual = analyze_add_type(&source);
+            assert_eq!(
+                actual,
+                Err(parse_limit_error(AddTypeResource::ParserTreeHeight)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_admission_at_tree_height_limit_returns_report_and_drops_flat_tree() {
+        let source = format!("1{}; Add-Type 'X'", " + 1".repeat(30));
+        let expected = CoreReport {
+            confirmed: vec![known(
+                135,
+                positional((123, 135), (123, 131), (132, 135)),
+                "X",
+                literal((132, 135), (133, 134)),
+                vec![],
+                vec![],
+            )],
+            coverage: (1..=30)
+                .rev()
+                .map(|i| gap(135, (0, 1 + 4 * i), RegionKind::Expression))
+                .collect(),
+            ..CoreReport::default()
+        };
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn source_admission_returns_inherited_detached_refusal_without_a_report() {
+        // Seven layers use 28 descents before the innermost statement.
+        let source = format!(
+            "Add-Type 'X'; {}! ! $obj.Value{}",
+            "\"$( ".repeat(7),
+            " )\"".repeat(7)
+        );
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(
+            actual,
+            Err(parse_limit_error(AddTypeResource::ParserDescents))
+        );
+    }
+
+    #[test]
+    fn source_admission_refuses_over_height_detached_wrapper() {
+        // The detached script is legal on its own; wrapping it would create
+        // a 33-node path even before attaching it to the containing string.
+        let source = format!("\"$(1{})\"", " + 1".repeat(30));
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(
+            actual,
+            Err(parse_limit_error(AddTypeResource::ParserTreeHeight))
+        );
+    }
+
+    #[test]
+    fn source_admission_at_tree_height_limit_drops_recovered_tree_with_original_diagnostic() {
+        // The EOF recovery leaf finishes the 30th binary fold (32 nodes
+        // including the script root). Even the earlier valid site is refused.
+        let source = format!("Add-Type 'X'; 1{} +", " + 1".repeat(29));
+        let expected = AnalysisError::Syntax {
+            lex_errors: vec![],
+            parse_errors: vec![ParseError {
+                message: "unexpected token ''".into(),
+                span: Span::new(133, 133),
+            }],
+        };
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Err(expected));
     }
 
     #[test]
@@ -1897,7 +3588,7 @@ mod tests {
         let source = "#xxx";
         let options = AnalysisOptions::default();
         let expected = AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+            resource: AddTypeResource::SourceBytes,
             limit: 3,
         };
 
@@ -1945,7 +3636,7 @@ mod tests {
         let source = SOURCE_ADMISSION_BOM_CONDITIONAL;
         let options = hypothesis_options();
         let expected = AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+            resource: AddTypeResource::SourceBytes,
             limit: 27,
         };
 
@@ -1996,7 +3687,7 @@ mod tests {
         let source = SOURCE_ADMISSION_BOM_MALFORMED;
         let options = AnalysisOptions::default();
         let expected = AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+            resource: AddTypeResource::SourceBytes,
             limit: 14,
         };
 
@@ -2010,7 +3701,7 @@ mod tests {
         let source = SOURCE_ADMISSION_BOM_MALFORMED;
         let options = hypothesis_options();
         let expected = AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+            resource: AddTypeResource::SourceBytes,
             limit: 14,
         };
 
@@ -2034,15 +3725,38 @@ mod tests {
             ..CoreReport::default()
         };
 
-        let actual = super::analyze_add_type(source, AnalysisOptions::default());
+        let actual = super::analyze_add_type(source, AddTypeOptions::default());
 
         assert_eq!(actual, Ok(expected));
     }
 
     #[test]
+    fn source_admission_default_entry_admits_exactly_256_kib_including_bom() {
+        let source = "\u{feff}#".to_owned() + &"x".repeat(262_140);
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Ok(CoreReport::default()));
+    }
+
+    #[test]
+    fn source_admission_default_entry_refuses_first_excess_original_byte_before_syntax() {
+        // The unterminated block comment would otherwise report a lex error.
+        let source = "\u{feff}<#".to_owned() + &"x".repeat(262_140);
+        let expected = AnalysisError::ResourceLimit {
+            resource: AddTypeResource::SourceBytes,
+            limit: 262_144,
+        };
+
+        let actual = analyze_add_type(&source);
+
+        assert_eq!(actual, Err(expected));
+    }
+
+    #[test]
     fn source_admission_resource_error_display_reports_only_the_byte_limit() {
         let error: &dyn std::error::Error = &AnalysisError::ResourceLimit {
-            resource: AnalysisResource::SourceBytes,
+            resource: AddTypeResource::SourceBytes,
             limit: 3,
         };
 
@@ -2066,7 +3780,7 @@ mod tests {
                     ..CoreReport::default()
                 };
 
-                let actual = super::analyze_add_type(source, options);
+                let actual = analyze_with_hypothesis_limits(source, options);
 
                 assert_eq!(actual, Ok(expected));
             }
@@ -2111,7 +3825,7 @@ mod tests {
 
         let actual = {
             let source = String::from("\u{feff}if ($p) { Add-Type 'é' }");
-            super::analyze_add_type(&source, hypothesis_options())
+            super::analyze_add_type(&source, conditional_hypotheses())
         };
 
         assert_eq!(actual, Ok(expected));
@@ -2143,7 +3857,7 @@ mod tests {
             ..CoreReport::default()
         };
 
-        let actual = super::analyze_add_type(source, hypothesis_options());
+        let actual = super::analyze_add_type(source, conditional_hypotheses());
 
         assert_eq!(actual, Ok(expected));
     }
@@ -2189,7 +3903,7 @@ mod tests {
             ..CoreReport::default()
         };
 
-        let actual = super::analyze_add_type(source, options);
+        let actual = analyze_with_hypothesis_limits(source, options);
 
         assert_eq!(actual, Ok(expected));
     }
@@ -2253,7 +3967,7 @@ mod tests {
             ],
         };
 
-        let actual = super::analyze_add_type(source, options);
+        let actual = analyze_with_hypothesis_limits(source, options);
 
         assert_eq!(actual, Ok(expected));
     }
@@ -2289,7 +4003,7 @@ mod tests {
                     ..CoreReport::default()
                 };
 
-                let actual = super::analyze_add_type(source, options);
+                let actual = analyze_with_hypothesis_limits(source, options);
 
                 assert_eq!(actual, Ok(expected));
             }
@@ -2388,7 +4102,7 @@ mod tests {
             ..hypothesis_options()
         };
 
-        let actual = super::analyze_add_type("", options);
+        let actual = analyze_with_hypothesis_limits("", options);
 
         assert_eq!(actual, Ok(CoreReport::default()));
     }
@@ -2404,7 +4118,7 @@ mod tests {
             parse_errors: vec![],
         };
 
-        let actual = super::analyze_add_type(source, hypothesis_options());
+        let actual = super::analyze_add_type(source, conditional_hypotheses());
 
         assert_eq!(actual, Err(expected));
     }
@@ -2449,7 +4163,7 @@ mod tests {
                 };
                 let expected = $expected;
 
-                let actual = super::analyze_add_type(source, options);
+                let actual = analyze_with_hypothesis_limits(source, options);
 
                 assert_eq!(actual, Ok(expected));
             }
@@ -3360,7 +5074,7 @@ mod tests {
                 },
                 CoverageGap {
                     span: Span::new(15, 58),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(
                         nested_context(script_context(73), ContextKind::ScriptBlock, (13, 60)),
                         ContextKind::Function("f".into()),
@@ -4067,7 +5781,7 @@ mod tests {
                 },
                 CoverageGap {
                     span: Span::new(15, 42),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(
                         nested_context(script_context(63), ContextKind::ScriptBlock, (13, 44)),
                         ContextKind::Function("f".into()),
@@ -4745,7 +6459,7 @@ mod tests {
             (21, 64)
         ),
         (21, 64),
-        DiscoveryReason::PendingFunctionAnalysis,
+        DiscoveryReason::FunctionNotAnalyzed,
         42,
         (56, 62)
     );
@@ -4760,7 +6474,7 @@ mod tests {
             (21, 62)
         ),
         (21, 62),
-        DiscoveryReason::PendingFunctionAnalysis,
+        DiscoveryReason::FunctionNotAnalyzed,
         40,
         (54, 60)
     );
@@ -5348,7 +7062,7 @@ mod tests {
                 gap(82, (8, 69), RegionKind::ControlFlow),
                 CoverageGap {
                     span: Span::new(14, 57),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(
                         script_context(82),
                         ContextKind::Function("f".into()),
@@ -5392,7 +7106,7 @@ mod tests {
                 gap(80, (8, 67), RegionKind::ControlFlow),
                 CoverageGap {
                     span: Span::new(14, 55),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(
                         script_context(80),
                         ContextKind::Function("f".into()),
@@ -6178,9 +7892,13 @@ mod tests {
                 let (mut node, mut tokens) = catch_header_fixture();
                 $change(&mut node, &mut tokens);
 
-                let actual = summarize_control_effects(&node, &tokens);
+                let actual = summarize_control_effects(
+                    &node,
+                    &tokens,
+                    &AnalysisBudget::new(ORDINARY_LIMITS),
+                );
 
-                assert_eq!(actual, WriteEffects::WholeEnvironment);
+                assert_eq!(actual, Ok(WriteEffects::WholeEnvironment));
             }
         };
     }
@@ -8192,7 +9910,7 @@ mod tests {
                 gap(85, (8, 72), RegionKind::ControlFlow),
                 CoverageGap {
                     span: Span::new(18, 61),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: context.clone(),
                 },
                 CoverageGap {
@@ -8842,7 +10560,7 @@ mod tests {
                 gap(35, (0, 6), RegionKind::ControlFlow),
                 CoverageGap {
                     span: Span::new(8, 35),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context,
                 },
             ],
@@ -8877,7 +10595,7 @@ mod tests {
                 gap(53, (0, 39), RegionKind::ControlFlow),
                 CoverageGap {
                     span: Span::new(10, 37),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context,
                 },
             ],
@@ -8915,7 +10633,7 @@ mod tests {
                 },
                 CoverageGap {
                     span: Span::new(2, 29),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(
                         block_context,
                         ContextKind::Function("f".into()),
@@ -8983,7 +10701,7 @@ mod tests {
                 },
                 CoverageGap {
                     span: Span::new(13, 40),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: nested_context(context, ContextKind::Function("f".into()), (13, 40),),
                 },
             ],
@@ -10560,26 +12278,31 @@ mod tests {
     }
 
     #[test]
-    fn analyze_pathological_nesting_returns_guarded_syntax_error_without_discovery() {
+    fn ordinary_parser_pathological_nesting_keeps_native_depth_diagnostic() {
         let source = format!("{}1{}", "(".repeat(512), ")".repeat(512));
-        // Match the parser's depth-guard tests: its bounded recursive descent
-        // requires an explicit default-sized 8 MiB stack, not the harness stack.
+        // This fixture is for the ordinary parser's legacy depth diagnostic,
+        // not evidence for the private analyzer profile on the harness stack.
         let thread = std::thread::Builder::new().stack_size(8 << 20);
 
         let actual = thread
-            .spawn(move || analyze_add_type(&source))
+            .spawn(move || {
+                let lexed = lex(&source);
+                (
+                    lexed.errors,
+                    super::super::parser::parse_tokens(&source, lexed.tokens).errors,
+                )
+            })
             .expect("test worker can be spawned")
             .join()
             .expect("parser guard must return without overflowing");
 
         assert!(
-            matches!(
-                &actual,
-                Err(AnalysisError::Syntax { lex_errors, parse_errors })
-                    if lex_errors.is_empty()
-                        && parse_errors.iter().any(|error| error.message == "expression nested too deeply")
-            ),
-            "expected parser-guard Syntax failure, got {actual:?}"
+            actual.0.is_empty()
+                && actual
+                    .1
+                    .iter()
+                    .any(|error| error.message == "expression nested too deeply"),
+            "expected native parser depth diagnostic, got {actual:?}"
         );
     }
 
@@ -10759,7 +12482,7 @@ mod tests {
                     ..$ordinary
                 };
 
-                let actual = super::analyze_add_type(source, hypothesis_options());
+                let actual = super::analyze_add_type(source, conditional_hypotheses());
 
                 assert_eq!(actual, Ok(expected));
             }
@@ -10835,7 +12558,7 @@ mod tests {
                 },
                 CoverageGap {
                     span: Span::new(40, 79),
-                    reason: DiscoveryReason::PendingFunctionAnalysis,
+                    reason: DiscoveryReason::FunctionNotAnalyzed,
                     context: function.clone(),
                 },
                 CoverageGap {
@@ -11178,7 +12901,7 @@ mod tests {
 
         let actual = {
             let source = String::from(ISOLATED_FILTER_SOURCE);
-            super::analyze_add_type(&source, hypothesis_options())
+            super::analyze_add_type(&source, conditional_hypotheses())
         };
 
         assert_eq!(actual, Ok(expected));
@@ -11474,7 +13197,7 @@ mod tests {
             fn $on() {
                 let expected = $expected;
 
-                let actual = super::analyze_add_type($source, hypothesis_options());
+                let actual = super::analyze_add_type($source, conditional_hypotheses());
 
                 assert_eq!(actual, Err(expected));
             }
@@ -11589,7 +13312,7 @@ mod tests {
             ),
         );
 
-        let actual = super::analyze_add_type(&source, hypothesis_options());
+        let actual = super::analyze_add_type(&source, conditional_hypotheses());
 
         assert_eq!(actual, Ok(expected));
     }
@@ -11624,7 +13347,7 @@ mod tests {
             ..CoreReport::default()
         };
 
-        let actual = super::analyze_add_type(source, options);
+        let actual = analyze_with_hypothesis_limits(source, options);
 
         assert_eq!(actual, Ok(expected));
     }
@@ -11683,7 +13406,7 @@ mod tests {
             )],
         };
 
-        let actual = super::analyze_add_type(&source, hypothesis_options());
+        let actual = super::analyze_add_type(&source, conditional_hypotheses());
 
         assert_eq!(actual, Ok(expected));
     }
@@ -11694,7 +13417,7 @@ mod tests {
             + &"$a=$a; ".repeat(30)
             + "if ($p) { Add-Type $a }"
             + &" elseif ($p) { Add-Type $a }".repeat(63)
-            + " else { Add-Type 'Y' }";
+            + " else { Add-Type 'Y' }; Add-Type 'S'";
         let mut assignments = vec![assignment((0, 6), (0, 2), (3, 6), "$a")];
         assignments.extend((0..30).map(|i| {
             let start = 8 + 7 * i;
@@ -11717,20 +13440,28 @@ mod tests {
             )
         };
         let mut unresolved: Vec<_> = (0..64)
-            .map(|i| conditional_site(2027, arm_site(i)))
+            .map(|i| conditional_site(2041, arm_site(i)))
             .collect();
         unresolved.push(conditional_site(
-            2027,
+            2041,
             positional((2013, 2025), (2013, 2021), (2022, 2025)),
         ));
         let expected = CoreReport {
+            confirmed: vec![known(
+                2041,
+                positional((2029, 2041), (2029, 2037), (2038, 2041)),
+                "S",
+                literal((2038, 2041), (2039, 2040)),
+                vec![],
+                vec![],
+            )],
             unresolved,
             coverage: vec![
-                gap(2027, (218, 2027), RegionKind::ControlFlow),
+                gap(2041, (218, 2027), RegionKind::ControlFlow),
                 hypothesis_truncation(
                     (2013, 2025),
                     HypothesisLimit::ProvenanceContextRecords,
-                    script_context(2027),
+                    script_context(2041),
                 ),
             ],
             // Each of 64 arms owns 1 literal, 31 assignments, 31 references
@@ -11746,14 +13477,13 @@ mod tests {
                         literal_origins: vec![literal((3, 6), (4, 5))],
                         assignment_origins: assignments.clone(),
                         reference_origins: references,
-                        context: script_context(2027),
+                        context: script_context(2041),
                     }
                 })
                 .collect(),
-            ..CoreReport::default()
         };
 
-        let actual = super::analyze_add_type(&source, hypothesis_options());
+        let actual = super::analyze_add_type(&source, conditional_hypotheses());
 
         assert_eq!(actual, Ok(expected));
     }
